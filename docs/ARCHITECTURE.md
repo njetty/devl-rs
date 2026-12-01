@@ -1171,9 +1171,10 @@ Benchmark identical warmed-up workloads with batching disabled, maximum size
 one, and enabled size/wait settings. Replay the same audio, arrival schedule,
 checkpoint cadence, and commit mix. Cover single-stream, concurrent steady
 load, and commit bursts over drafts, with both uniform and uneven row shapes.
-Measure completed streams and generated tokens per second, TTFS (audio start
-to first published partial), commit-to-final latency, and queue/collection and
-backend execution time. Report latency percentiles, achieved batch sizes,
+Measure completed streams and generated tokens per second, time from audio start
+to first published partial, TTFS from commit to final publication, and time
+spent in queues, batch collection, and backend execution. Report latency
+percentiles, achieved batch sizes,
 fallback frequency, and peak memory where measurable. Compare final token
 sequences against scalar in each run and report any divergences alongside
 performance. Record hardware, model identifier and revision, dtype, workload
