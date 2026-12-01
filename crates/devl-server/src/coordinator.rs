@@ -908,9 +908,11 @@ where
             drop(guard);
             let first = matches!(released, Slot::Ready(_));
             drop(released);
-            plock(&self.ctx.registry).streams.remove(&self.id);
-            if first && let Some(o) = &self.observer {
-                o.released();
+            if first {
+                plock(&self.ctx.registry).streams.remove(&self.id);
+                if let Some(o) = &self.observer {
+                    o.released();
+                }
             }
         }
     }

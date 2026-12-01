@@ -331,6 +331,13 @@ impl StreamObserver {
     pub(crate) fn job_finished(&self, clock: JobClock, outcome: JobOutcome) {
         let mut outbox = lock(&self.outbox);
         let at = Instant::now();
+        // A terminal transition can race the worker's outcome calculation.
+        // Classify the finish under the same lock that orders both events.
+        let outcome = if outbox.ended_at.is_some() && outcome != JobOutcome::Panicked {
+            JobOutcome::Cancelled
+        } else {
+            outcome
+        };
         self.record_at(
             &mut outbox,
             at,
@@ -392,7 +399,62 @@ impl StreamObserver {
                 }
             };
             // An observer panic drops this event only.
-            let _ = catch_unwind(AssertUnwindSafe(|| self.observer.on_event(&event)));
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| self.observer.on_event(&event)))
+                && let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload)))
+            {
+                // A custom panic payload can itself panic when dropped.
+                std::mem::forget(secondary);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_observer_panic_payload_cannot_stop_delivery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PanicsOnDrop;
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("panic while dropping observer payload");
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let stream = StreamObserver::open(
+            Arc::new(move |_: &ObserverEvent| {
+                if count.fetch_add(1, Ordering::Relaxed) == 0 {
+                    std::panic::panic_any(PanicsOnDrop);
+                }
+            }),
+            StreamId(1),
+        );
+        stream.ended(EndReason::Cancelled);
+        stream.flush();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn terminal_transition_classifies_a_racing_finish_as_cancelled() {
+        let stream = StreamObserver::open(Arc::new(|_: &ObserverEvent| {}), StreamId(1));
+        let job = JobRef {
+            kind: JobKind::Commit,
+            seq: 1,
+        };
+        let clock = stream.job_started(job, None, 1);
+        stream.ended(EndReason::Cancelled);
+        stream.job_finished(clock, JobOutcome::Completed);
+        assert!(matches!(
+            lock(&stream.outbox).queue.back().unwrap().kind,
+            EventKind::JobFinished {
+                outcome: JobOutcome::Cancelled,
+                ..
+            }
+        ));
     }
 }
