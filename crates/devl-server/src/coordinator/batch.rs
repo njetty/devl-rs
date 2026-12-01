@@ -22,42 +22,59 @@
 //! first fails its stream and invalidates the stream's queued and admitted
 //! work, so no successor job for that stream can be admitted, and no event can
 //! be published for it, once the permit is released.
+//!
+//! Observer events are recorded at the same points as on the scalar path:
+//! `JobStarted` just before a pass begins (before encoding), `JobFinished`
+//! when its row retires and before any partial or final it produces. They are
+//! delivered after each operation boundary and after the lane, with no lock
+//! held.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
+use std::time::Instant;
 
 use devl_core::{
     BatchJobStatus, BatchScheduler, CommitStart, DevlBackend, DevlSession, JobPermit, JobPriority,
     PassKind, PassStep, ScheduledJob, SessionPass, StreamId, run_pass_step,
 };
 
-use super::{AssertUnwindSafe, Shared, Slot, StreamShared, catch_unwind, internal, plock};
+use super::{
+    AssertUnwindSafe, Queued, Shared, Slot, StreamShared, catch_unwind, internal, job_kind, plock,
+};
+use crate::observer::{JobClock, JobOutcome, JobRef};
 
 type Payload<B> = Arc<StreamShared<B>>;
 
 pub(super) fn worker_loop<B: DevlBackend + Clone + Send + Sync + 'static>(
     shared: &Shared<B>,
-    scheduler: &BatchScheduler<Payload<B>>,
+    scheduler: &BatchScheduler<Queued<B>>,
 ) where
     B::AudioEncoding: Send,
 {
     while let Some(jobs) = scheduler.next_batch() {
-        let streams: Vec<Payload<B>> = jobs.iter().map(|job| Arc::clone(job.payload())).collect();
+        let streams: Vec<Payload<B>> = jobs
+            .iter()
+            .map(|job| Arc::clone(&job.payload().stream))
+            .collect();
         // A panic has already failed and retired every stream that still owned
         // a row (see `FailOnUnwind`). Streams whose rows retired earlier may
         // already run on another lane, so they are not touched here.
-        let _ = catch_unwind(AssertUnwindSafe(|| run_lane(shared, scheduler, jobs)));
-        for stream in streams {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            run_lane(shared, scheduler, jobs, &streams);
+        }));
+        for stream in &streams {
             stream.release_session(true);
+            stream.flush_observer();
         }
     }
 }
 
 fn run_lane<B: DevlBackend + Clone + Send + Sync + 'static>(
     shared: &Shared<B>,
-    scheduler: &BatchScheduler<Payload<B>>,
-    jobs: Vec<ScheduledJob<Payload<B>>>,
+    scheduler: &BatchScheduler<Queued<B>>,
+    jobs: Vec<ScheduledJob<Queued<B>>>,
+    streams: &[Payload<B>],
 ) where
     B::AudioEncoding: Send,
 {
@@ -65,7 +82,11 @@ fn run_lane<B: DevlBackend + Clone + Send + Sync + 'static>(
     let limit = shared.config.batching.max_batch_size.max(1);
     // Every job becomes a row before any admission work runs, so a panic while
     // admitting one job fails each stream of the lane before its permit drops.
-    let rows: Vec<Row<B>> = jobs.into_iter().map(Row::new).collect();
+    let batch_jobs = jobs.len();
+    let rows: Vec<Row<B>> = jobs
+        .into_iter()
+        .map(|job| Row::new(job, batch_jobs))
+        .collect();
     let mut rows: Vec<Row<B>> = rows
         .into_iter()
         .filter_map(|row| row.admit(scheduler))
@@ -80,6 +101,9 @@ fn run_lane<B: DevlBackend + Clone + Send + Sync + 'static>(
             .zip(statuses)
             .filter_map(|(row, status)| row.at_boundary(status, backend))
             .collect();
+        for stream in streams {
+            stream.flush_observer();
+        }
         if rows.is_empty() {
             return;
         }
@@ -182,8 +206,8 @@ where
     }
 }
 
-/// One scheduled job. Fields drop in order: unwind guard, pass, session loan,
-/// then permit.
+/// One scheduled job. `Drop` records an unfinished started job first; fields
+/// then drop in order: unwind guard, pass, session loan, then permit.
 struct Row<B: DevlBackend + Clone + Send + Sync + 'static>
 where
     B::AudioEncoding: Send,
@@ -196,16 +220,34 @@ where
     /// Commit audio snapshot for `Final.audio_samples`.
     audio_samples: u64,
     error: Option<String>,
+    /// Observer: submission time, lane size, and the started job's clock.
+    submitted: Option<Instant>,
+    batch_jobs: usize,
+    clock: Option<JobClock>,
     _permit: JobPermit,
+}
+
+impl<B: DevlBackend + Clone + Send + Sync + 'static> Drop for Row<B>
+where
+    B::AudioEncoding: Send,
+{
+    fn drop(&mut self) {
+        let outcome = if thread::panicking() {
+            JobOutcome::Panicked
+        } else {
+            JobOutcome::Cancelled
+        };
+        self.finish(outcome);
+    }
 }
 
 impl<B: DevlBackend + Clone + Send + Sync + 'static> Row<B>
 where
     B::AudioEncoding: Send,
 {
-    fn new(job: ScheduledJob<Payload<B>>) -> Self {
+    fn new(job: ScheduledJob<Queued<B>>, batch_jobs: usize) -> Self {
         let (priority, seq) = (job.priority(), job.seq());
-        let (stream, permit) = job.into_parts();
+        let (Queued { stream, submitted }, permit) = job.into_parts();
         Self {
             unwind: FailOnUnwind(stream),
             pass: None,
@@ -214,7 +256,31 @@ where
             seq,
             audio_samples: 0,
             error: None,
+            submitted,
+            batch_jobs,
+            clock: None,
             _permit: permit,
+        }
+    }
+
+    /// Record `JobStarted` when observed.
+    fn start(&mut self) {
+        let job = JobRef {
+            kind: job_kind(self.priority),
+            seq: self.seq,
+        };
+        self.clock = self
+            .unwind
+            .0
+            .observer
+            .as_ref()
+            .map(|o| o.job_started(job, self.submitted, self.batch_jobs));
+    }
+
+    /// Record `JobFinished` for a started job, once.
+    fn finish(&mut self, outcome: JobOutcome) {
+        if let (Some(o), Some(clock)) = (self.unwind.0.observer.as_ref(), self.clock.take()) {
+            o.job_finished(clock, outcome);
         }
     }
 
@@ -238,7 +304,7 @@ where
     }
 
     /// Take ownership of the stream's session and start the job's pass.
-    fn admit(mut self, scheduler: &BatchScheduler<Payload<B>>) -> Option<Self> {
+    fn admit(mut self, scheduler: &BatchScheduler<Queued<B>>) -> Option<Self> {
         let stream = Arc::clone(self.stream());
         if self.priority == JobPriority::Draft {
             let st = plock(&stream.state);
@@ -251,30 +317,45 @@ where
         if self.closed() {
             return None;
         }
+        // Checked and recorded under the state lock, so a job never starts
+        // after `StreamEnded`. A draft also yields before encoding when a
+        // commit is already waiting.
+        {
+            let st = plock(&stream.state);
+            if st.done
+                || (self.priority == JobPriority::Draft
+                    && (st.committing
+                        || scheduler.job_status(stream.id, self.seq) != BatchJobStatus::Active))
+            {
+                return None;
+            }
+            self.start();
+        }
         match self.priority {
             JobPriority::Draft => {
-                // Yield before encoding when a commit is already waiting.
-                if plock(&stream.state).committing
-                    || scheduler.job_status(stream.id, self.seq) != BatchJobStatus::Active
-                {
-                    return None;
-                }
                 // Draft errors are non-fatal and leave the session intact.
-                self.pass = Some(self.session().begin_draft_pass().ok()?);
+                match self.session().begin_draft_pass() {
+                    Ok(pass) => self.pass = Some(pass),
+                    Err(_) => {
+                        self.finish(JobOutcome::Failed);
+                        return None;
+                    }
+                }
             }
             JobPriority::Commit => {
-                let session = self.session();
-                let samples = session.audio_buffer().len() as u64;
-                match session.begin_commit_pass() {
+                let samples = self.session().audio_buffer().len() as u64;
+                match self.session().begin_commit_pass() {
                     Ok(CommitStart::Pass(pass)) => {
                         self.pass = Some(pass);
                         self.audio_samples = samples;
                     }
                     Ok(CommitStart::Promoted(result)) => {
+                        self.finish(JobOutcome::Completed);
                         stream.publish_final(Ok((result.tokens, samples)));
                         return None;
                     }
                     Err(e) => {
+                        self.finish(JobOutcome::Failed);
                         stream.publish_final(Err(e.to_string()));
                         return None;
                     }
@@ -298,15 +379,28 @@ where
         let step = self.step(backend);
         let audio_samples = self.audio_samples;
         let pass = self.pass.take().expect("live row has a pass");
-        let session = self.session();
         match pass.kind() {
             PassKind::Draft => {
                 if cancelled || step == PassStep::Failed {
                     // Discard. The prior checkpoint stays intact.
+                    self.finish(if cancelled {
+                        JobOutcome::Cancelled
+                    } else {
+                        JobOutcome::Failed
+                    });
                     return None;
                 }
                 if step == PassStep::Done || status == BatchJobStatus::Yield {
-                    if let Some(outcome) = session.finish_draft_pass(pass) {
+                    let outcome = self.session().finish_draft_pass(pass);
+                    self.finish(match &outcome {
+                        Some(o) if o.is_preempted() => JobOutcome::Preempted,
+                        Some(_) => JobOutcome::Completed,
+                        // Yielded before verification: the prior checkpoint
+                        // stays and nothing is published.
+                        None if step != PassStep::Done => JobOutcome::Preempted,
+                        None => JobOutcome::Failed,
+                    });
+                    if let Some(outcome) = outcome {
                         let result = outcome.result();
                         let text = (stream.ctx.detokenizer)(&result.tokens);
                         stream.publish_partial(result.audio_samples as u64, text);
@@ -316,21 +410,29 @@ where
             }
             PassKind::Commit => {
                 if cancelled {
-                    session.abort_commit_pass();
+                    self.session().abort_commit_pass();
+                    self.finish(JobOutcome::Cancelled);
                     return None;
                 }
                 match step {
                     PassStep::Failed => {
-                        session.abort_commit_pass();
+                        self.session().abort_commit_pass();
+                        self.finish(JobOutcome::Failed);
                         let msg = self.error.take().unwrap_or_else(|| "commit failed".into());
                         stream.publish_final(Err(msg));
                         return None;
                     }
                     PassStep::Done => {
-                        let result = session
+                        let result = self
+                            .session()
                             .finish_commit_pass(pass)
                             .map(|r| (r.tokens.clone(), audio_samples))
                             .map_err(|e| e.to_string());
+                        self.finish(if result.is_ok() {
+                            JobOutcome::Completed
+                        } else {
+                            JobOutcome::Failed
+                        });
                         stream.publish_final(result);
                         return None;
                     }

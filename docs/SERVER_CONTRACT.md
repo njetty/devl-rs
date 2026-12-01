@@ -1,6 +1,6 @@
 # `devl-server` Streaming Contract
 
-Status: contract version `1.0`, implemented in `crates/devl-server` as types, binary audio framing, limits, and a validating per-stream state machine. The session coordinator (`Coordinator`, `StreamSession`) drives per-stream sessions through `PriorityScheduler`. A synchronous WebSocket adapter (`WsServer`) and an HTTP/1.1 streaming adapter (`HttpServer`) map the contract onto connections. Optional server-side endpointing is implemented as hooks (see [Endpointing](#endpointing)). A local `devl-server` binary selects the backend and serves both adapters (see [Local server](#local-server)). Authentication, TLS, and hosted deployment are not implemented; see [Boundaries](#boundaries).
+Status: contract version `1.0`, implemented in `crates/devl-server` as types, binary audio framing, limits, and a validating per-stream state machine. The session coordinator (`Coordinator`, `StreamSession`) drives per-stream sessions through `PriorityScheduler`. A synchronous WebSocket adapter (`WsServer`) and an HTTP/1.1 streaming adapter (`HttpServer`) map the contract onto connections. Optional server-side endpointing is implemented as hooks (see [Endpointing](#endpointing)). An optional coordinator observer reports lifecycle and timing events (see [Observation](#observation)). A local `devl-server` binary selects the backend and serves both adapters (see [Local server](#local-server)). Authentication, TLS, and hosted deployment are not implemented; see [Boundaries](#boundaries).
 
 The contract is transport-neutral. It defines what a client and server may say to each other for one stream, not how bytes travel. Control message serialization is chosen by endpoint adapters; the WebSocket adapter uses JSON (see [WebSocket adapter](#websocket-adapter)). Audio has a defined byte layout.
 
@@ -123,6 +123,7 @@ In this crate (`devl-server`):
 - `Coordinator` and `StreamSession`: a worker pool that owns one `DevlSession` per stream, submits drafts and commits to `PriorityScheduler`, and releases credit. See [Coordinator](#coordinator).
 
 - `EndpointPolicy` hooks and a deterministic reference policy. See [Endpointing](#endpointing).
+- `CoordinatorObserver`, an opt-in lifecycle and timing callback. See [Observation](#observation).
 - `WsServer` and the JSON control encoding in `wire`: a WebSocket adapter over the coordinator. See [WebSocket adapter](#websocket-adapter).
 - `HttpServer`: an HTTP/1.1 adapter over the same coordinator. See [HTTP adapter](#http-adapter).
 
@@ -131,6 +132,7 @@ In this crate (`devl-server`):
 Not in this crate:
 
 - Authentication, TLS, rate limiting, and hosted deployment.
+- Logging, metrics export, and tracing backends. The observer is a callback; forwarding its events is the embedder's concern.
 
 Dependencies: `devl-server` depends on `devl-core` (for `StreamId`), `thiserror`, `serde`, `serde_json`, `tungstenite` (handshake feature only, blocking I/O) for the WebSocket adapter, and `hyper`, `hyper-util`, and `tokio` for the HTTP adapter, which owns a private runtime. With the optional `candle` feature the binary and the opt-in smoke test also use `devl-candle`, `candle-*`, and `tokenizers`; the library does not. The coordinator and the WebSocket adapter are synchronous and `devl-core` is unchanged: protocol ownership, verification, rollback, and commit-over-draft scheduling remain there.
 
@@ -241,6 +243,40 @@ enum EndpointDecision { Continue, Checkpoint, EndTurn }
 
 Limits: one turn per stream and one automatic end of turn; resolution is a frame (up to `max_frame_samples`); policies cannot emit text or alter audio; an automatic end of turn that races the client may still reach a client that sends more audio, which the server then ignores until the terminal event is delivered.
 
+## Observation
+
+`Coordinator::with_hooks(backend, detokenizer, config, hooks)` accepts `CoordinatorHooks { endpointing, observer }`. `Coordinator::new` and `with_endpointing` install no observer, and `CoordinatorHooks::default()` behaves exactly like `Coordinator::new`. Without an observer the coordinator takes no timestamps for observation. `CoordinatorConfig` is unchanged. The wire contract does not change, and the `devl-server` binary installs no observer.
+
+```rust
+pub trait CoordinatorObserver: Send + Sync {
+    fn on_event(&self, event: &ObserverEvent);
+}
+pub struct ObserverEvent { pub stream: StreamId, pub at: Instant, pub kind: EventKind }
+```
+
+Events (`EventKind`) for one stream:
+
+| Event | Recorded when | Fields |
+|---|---|---|
+| `StreamOpened` | `open_stream` admits the stream | |
+| `CommitAccepted` | the stream moves to committing and the commit is submitted | `automatic` (endpoint policy) |
+| `JobStarted` | a job holds the session and is about to run model work (before encoding) | `job` (`kind`, `seq`), `queued`, `batch_jobs` |
+| `JobFinished` | a started job ends | `job`, `outcome`, `elapsed` |
+| `PartialQueued` | a `Partial` enters the outbound queue | `revision`, `audio_samples` |
+| `StreamEnded` | the stream becomes terminal | `reason`, `open_for` |
+| `StreamReleased` | the session is dropped and the admission slot freed | `since_end` |
+
+- **Content.** Events carry identifiers, counts, reasons, and timings. They contain no audio, token ids, transcript text, or client messages.
+- **Identifiers.** `stream` is the coordinator-assigned `StreamId` (`StreamSession::stream_id`), unique per coordinator. `job.seq` is the scheduler sequence number, unique per coordinator and increasing with submission order; a draft that replaces a queued draft has a new number.
+- **Clock and units.** `at` is a monotonic `std::time::Instant` taken when the coordinator records the transition, not when the observer runs. `queued` is from the job's submission to `JobStarted`, `elapsed` from `JobStarted` to `JobFinished`, `open_for` from `StreamOpened` to `StreamEnded`, and `since_end` from `StreamEnded` to `StreamReleased`; all are `Duration`s computed from the same instants as the events' `at`. `audio_samples` counts mono samples at 16 kHz. `batch_jobs` is the number of jobs admitted together into the executing lane, 1 on the scalar path.
+- **Outcomes.** `Completed` (a draft reached a stop token or token limit; a commit produced a result), `Preempted` (a draft yielded to a waiting commit; its verified prefix may still be published), `Cancelled` (the stream ended while the job ran; the result is discarded), `Failed` (backend error; non-fatal for drafts), `Panicked`.
+- **End reasons.** `Final`, `Cancelled` (`Cancel`, or `Close` while streaming or committing), `Closed` (`Close` before `Start`), `Disconnected` (handle dropped), `Failed(code)` (an `Error` event with that code), `Shutdown` (`Coordinator::shutdown`).
+- **Ordering.** Per stream, events are delivered in recording order and their `at` never decreases. `StreamOpened` is first and `StreamReleased` last; `StreamEnded` and `StreamReleased` occur exactly once. `JobStarted` and `JobFinished` alternate with matching `job`. A draft's `JobFinished` precedes the `PartialQueued` it produces, and a commit's `JobFinished` precedes `StreamEnded` with `Final`. `CommitAccepted` precedes the commit's `JobStarted`. No `CommitAccepted`, `PartialQueued`, or `JobStarted` follows `StreamEnded`. Different streams have no relative order.
+- **Jobs.** Only jobs that start model work are reported. A queued job removed by cancellation or by commit eviction, and a dequeued job that finds its stream terminal (or, for a draft, committing), produce no events. Scalar and batched execution record the same events at the same points.
+- **Cancellation and shutdown.** Cancel, close, disconnect, errors, and shutdown record `StreamEnded` at once. A job running at that moment finishes its in-flight call and then records `JobFinished` with `Cancelled`, followed by `StreamReleased`. A running scalar commit cannot be interrupted, so its `JobFinished` and the stream's `StreamReleased` wait for the commit to return; `since_end` measures that hold.
+- **Panics.** A panicking job records `JobFinished` with `Panicked`, then `StreamEnded` with `Failed(internal)` unless the stream had already ended. In a batch lane this applies to every stream that still owned a row in the lane. A panic inside `on_event` is caught and drops only that event; inference, cleanup, and later events continue.
+- **Concurrency and overhead.** `on_event` runs synchronously on coordinator threads: connection threads (inside `send`, handle drop, `open_stream`, and `shutdown`) and inference workers. Calls for different streams can run concurrently; calls for one stream never overlap. Events are queued per stream and delivered with no coordinator, scheduler, stream, or session lock held; a thread that is delivering a stream's events also delivers events another thread records for that stream meanwhile. Time spent in `on_event` delays that thread's next job or message, so an observer should only record or forward the event (for example into a bounded channel) and must not block or call back into the coordinator.
+
 ## WebSocket adapter
 
 `WsServer::bind(addr, Arc<Coordinator>, WsConfig)` listens on a TCP address and serves one stream per WebSocket connection. All stream decisions stay in the coordinator; the adapter parses frames, calls `StreamSession::send`, and forwards `try_recv_event` output. It is synchronous: one accept thread and one thread per connection, with no async runtime.
@@ -342,5 +378,6 @@ Server-side limits applied per backend: Whisper streams are capped at 30 s of au
 ### Test coverage
 
 - `tests/batching.rs` runs in CI. With a deterministic batch-capable mock it checks that queued commits share verification and decode calls and match the offline decode, that batch sizes zero and one and a backend without batch support issue no batched call, the configured size limit, that a commit accepted during an in-flight draft decode call makes both drafts retire after that call with their verified prefixes, cancel and disconnect during a batched call, shutdown with a batch in flight, recovery after a backend panic, that a panic in a model call or in encoding at admission fails the stream and removes its queued commit before the panicked job's permit is released (with a second lane ready to admit it), that a commit accepted while a retiring row is detokenized prevents the next call, and HTTP and WebSocket streams batched on one coordinator with finals equal to a batch size of one. Each test also checks that every session is dropped and every permit released.
+- `tests/observer.rs` runs in CI. On the scalar and batched paths it checks the exact event sequence of a draft, partial, commit, and final; a cancel during a running draft and during a running commit (`StreamEnded` before the cancelled `JobFinished`, then `StreamReleased`); that a queued commit removed by cancel reports no job events; every end reason; a backend panic; an automatic commit from an endpoint policy; that observer panics lose only their own events and do not affect finals or cleanup; that default hooks match `Coordinator::new`; and, with concurrent streams mixing commits, cancels, closes, and disconnects, the per-stream ordering, identifier, and duration invariants and that calls for one stream never overlap.
 - `tests/e2e_smoke.rs` runs in CI. It starts the real binary with the mock backend and checks, for both transports against one server: final text equal to the backend's offline decode, split frames, disconnect followed by reuse of the only stream slot, a `sequence_violation` error followed by a clean stream, endpointing without a client `commit`, shutdown when stdin closes, and concurrent HTTP and WebSocket streams of uneven length with `--max-batch-size` 1, 4 (with a collection delay), and 8, whose finals must equal the offline decode in every configuration.
 - `tests/real_model_smoke.rs` is opt-in (`#[ignore]`, feature `candle`). For Whisper and the pinned Qwen3-ASR checkpoint it compares the final token ids of a direct `DevlSession` with the ids behind the `final` event of an HTTP stream and of a WebSocket stream over identical PCM and session settings. The wire carries text only, so the ids are read at the coordinator's detokenizer, and the test requires that the final text map to exactly the direct session's ids. Procedure: README, "CI and real-model smoke checks".
