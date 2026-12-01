@@ -1,6 +1,10 @@
 //! Final-over-draft priority scheduler with per-stream coalescing and
 //! cooperative step-level preemption.
 
+mod batch;
+
+pub use batch::{BatchJobStatus, BatchScheduler, BatchSchedulerConfig, BatchSubmitError};
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
