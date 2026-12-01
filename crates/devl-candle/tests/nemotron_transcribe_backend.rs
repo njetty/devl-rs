@@ -7,7 +7,8 @@
 //!
 //! Covered: empty draft, `k - 1` fed positions, the prompt-boundary checkpoint, rollback of
 //! recurrent, convolution, and attention state to `P + accepted_len`, rejected suffixes,
-//! bitwise replay of step-recorded inputs, unchanged state on every error, encoding binding,
+//! verification rows that equal decode steps bit for bit and do not depend on the draft suffix,
+//! bitwise replay of verification- and step-recorded inputs, unchanged state on every error, encoding binding,
 //! audio bounds, and production `DevlSession` runs (streaming drafts, seeded rejected suffix,
 //! empty draft, reset, interleaved sessions).
 
@@ -21,7 +22,7 @@ use devl_candle::nemotron_transcribe::{
     AudioEncoderConfig, DecoderState, LayerState, MAX_SAMPLES, NemotronAudioConfig,
     NemotronAudioModel, NemotronBackendConfig, NemotronDecodeState, NemotronDecoder, NemotronError,
     NemotronFrontend, NemotronTextConfig, NemotronTranscribeBackend, NemotronTranscribeModel,
-    TextBlockKind, argmax,
+    ROW_TILE, TextBlockKind, argmax,
 };
 use devl_core::{DevlBackend, DevlSession, SessionConfig, TokenId};
 use nemotron_common::Probe;
@@ -386,20 +387,6 @@ fn bits(t: &Tensor) -> Vec<u32> {
         .collect()
 }
 
-fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
-    assert_eq!(a.dims(), b.dims());
-    (a - b)
-        .unwrap()
-        .abs()
-        .unwrap()
-        .flatten_all()
-        .unwrap()
-        .max(0)
-        .unwrap()
-        .to_scalar::<f32>()
-        .unwrap()
-}
-
 /// Bitwise fingerprint of a decoder state: length plus every tensor's bits, in block order.
 fn fingerprint(s: &DecoderState) -> (usize, Vec<Vec<u32>>) {
     let mut out = Vec::new();
@@ -447,23 +434,6 @@ fn attention_lens(s: &DecoderState) -> Vec<usize> {
             _ => None,
         })
         .collect()
-}
-
-fn assert_close(a: &DecoderState, b: &DecoderState, tol: f32) {
-    assert_eq!(a.len(), b.len());
-    for (x, y) in a.layers().iter().zip(b.layers()) {
-        match (x, y) {
-            (LayerState::Mamba(x), LayerState::Mamba(y)) => {
-                assert!(max_diff(&x.conv, &y.conv) <= tol);
-                assert!(max_diff(&x.ssm, &y.ssm) <= tol);
-            }
-            (LayerState::Attention(Some((ka, va))), LayerState::Attention(Some((kb, vb)))) => {
-                assert!(max_diff(ka, kb) <= tol && max_diff(va, vb) <= tol);
-            }
-            (LayerState::Moe, LayerState::Moe) => {}
-            _ => panic!("layer kinds differ"),
-        }
-    }
 }
 
 /// Drive the backend directly from a verified state: resume from `seed`, as `devl-core` does.
@@ -590,13 +560,94 @@ fn rejected_suffix_rolls_back_all_state_and_resumes_offline_greedy() {
     let state = kv.decoder_state().unwrap();
     assert_eq!(state.len(), p + accepted);
     assert!(attention_lens(state).iter().all(|&n| n == p + accepted));
-    // Rows recorded by the chunked verification replay through the recurrent step: close to,
-    // not necessarily bitwise equal to, the stepped offline state (docs Section 8.7).
-    assert_close(state, &o.stepped[accepted - 1], 1e-4);
+    // Verification computes each position as a decode step does, so its recorded rows replay to
+    // the stepped offline state bit for bit.
+    assert_eq!(fingerprint(state), fingerprint(&o.stepped[accepted - 1]));
 
     let mut seeded = o.ids[..accepted].to_vec();
     seeded.push(out.argmax_tokens[accepted]);
     assert_eq!(resume(&b, &enc, &mut kv, seeded), o.ids);
+}
+
+#[test]
+fn verification_rows_equal_decode_steps_and_ignore_the_draft_suffix() {
+    let b = NemotronTranscribeBackend::new(
+        model(),
+        NemotronBackendConfig {
+            max_generated_tokens: 3 * ROW_TILE,
+            return_logits: true,
+            ..config()
+        },
+    )
+    .unwrap();
+    let pcm = clip(4_000, 2);
+    let enc = b.encode_audio(&pcm, None).unwrap();
+    let p = enc.prompt_len();
+    // Long enough to span several row tiles; ids need not be a plausible transcript.
+    let draft: Vec<TokenId> = values(7, 2 * ROW_TILE + 3, 1.0)
+        .iter()
+        .map(|v| ((v + 1.0) * 19.99) as TokenId)
+        .collect();
+    let k = draft.len();
+    let verify = |d: &[TokenId]| {
+        let mut kv = b.new_kv_cache().unwrap();
+        let out = b.verify_draft(&enc, &mut kv, d).unwrap();
+        (out.argmax_tokens, out.logits.unwrap(), kv)
+    };
+    let row_bits = |rows: &[Vec<f32>]| -> Vec<Vec<u32>> {
+        rows.iter()
+            .map(|r| r.iter().map(|v| v.to_bits()).collect())
+            .collect()
+    };
+    let (argmax, logits, mut kv) = verify(&draft);
+    assert_eq!(argmax.len(), k);
+
+    // Drafts that share a prefix and differ after it, with equal and different lengths, give
+    // the same rows over the shared prefix (row i depends on draft[..i] only).
+    for (split, len) in [
+        (3, k),
+        (ROW_TILE, k),
+        (ROW_TILE + 2, k),
+        (5, ROW_TILE + 1),
+        (9, 12),
+    ] {
+        let mut other = draft[..len].to_vec();
+        for (i, t) in other.iter_mut().enumerate().skip(split) {
+            *t = (*t + 1 + i as TokenId % 3) % 40;
+        }
+        let (a, l, _) = verify(&other);
+        assert_eq!(a.len(), len);
+        assert_eq!(a[..=split], argmax[..=split], "split {split}, len {len}");
+        assert_eq!(
+            row_bits(&l[..=split]),
+            row_bits(&logits[..=split]),
+            "split {split}, len {len}"
+        );
+    }
+
+    // Each verification row equals the decode step that feeds the same ids, bit for bit.
+    let mut stepped_kv = b.new_kv_cache().unwrap();
+    let first = b.verify_draft(&enc, &mut stepped_kv, &draft[..1]).unwrap();
+    let mut step_rows = first.logits.unwrap();
+    let mut step_states = vec![fingerprint(stepped_kv.decoder_state().unwrap())];
+    for &t in &draft[..k - 1] {
+        step_rows.push(
+            b.decode_step(&enc, &mut stepped_kv, t)
+                .unwrap()
+                .logits
+                .unwrap(),
+        );
+        step_states.push(fingerprint(stepped_kv.decoder_state().unwrap()));
+    }
+    assert_eq!(row_bits(&logits), row_bits(&step_rows));
+    assert_eq!(fingerprint(kv.decoder_state().unwrap()), step_states[k - 1]);
+    // Rows recorded by the verification replay to the stepped states bit for bit.
+    for m in [k - 2, ROW_TILE + 1, ROW_TILE, ROW_TILE - 1, 3, 0] {
+        b.rollback_kv(&mut kv, m).unwrap();
+        let state = kv.decoder_state().unwrap();
+        assert_eq!(state.len(), p + m);
+        assert_eq!(fingerprint(state), step_states[m], "m = {m}");
+    }
 }
 
 #[test]

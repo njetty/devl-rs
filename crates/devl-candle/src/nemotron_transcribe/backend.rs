@@ -15,7 +15,10 @@
 //! - [`DevlBackend::verify_draft`] prefills the `P` prompt rows in one forward (the same call
 //!   the offline driver makes, so the state at `P` and `argmax_tokens[0]` equal the offline
 //!   ones), records the Mamba-2 states at `P` as the replay checkpoint, then feeds
-//!   `draft[..k - 1]` in a second forward and records each position's replay inputs.
+//!   `draft[..k - 1]` in a second, stepped forward ([`NemotronDecoder::forward_steps`]) and
+//!   records each position's replay inputs. The stepped forward batches the weight products of
+//!   all positions and computes each position as `decode_step` would, so verification row `i`
+//!   equals the corresponding offline step bit for bit and does not depend on `draft[i..]`.
 //! - [`DevlBackend::rollback_kv`] rebuilds the Mamba-2 recurrent and convolution states at
 //!   `P + accepted_len` by replaying the retained inputs onto the checkpoint, and truncates the
 //!   attention keys and values of every attention block to `P + accepted_len`.
@@ -55,18 +58,15 @@
 //!
 //! # Numerical limits
 //!
-//! Exactness against offline greedy decoding holds in exact arithmetic (Section 3). In floating
-//! point (Section 8.7):
+//! Within this backend, verification, rollback, and decoding are bitwise consistent with the
+//! offline driver (prompt prefill, then one step per token): verification rows equal decode
+//! steps, and replayed states equal stepped states (Section 8.14). Parity with upstream is a
+//! separate, per-fixture observation (Sections 8.13 and 8.14):
 //!
-//! - Draft positions are processed by the chunked scan, offline decoding by the recurrent step.
-//!   A verification argmax can therefore differ from the offline argmax at a near-tie.
-//! - Replay restoration applies inputs recorded by the chunked verification forward with the
-//!   recurrent update, so a restored state rounds differently from a stepped state. Inputs
-//!   recorded by `decode_step` replay bit for bit.
+//! - The Rust kernels round differently from the upstream kernels, so an offline argmax can
+//!   differ from upstream at a near-tie.
 //! - The speaker-activity threshold is a discontinuity; [`NemotronAudioEncoding::min_threshold_distance`]
 //!   reports how close the clip came to it.
-//!
-//! Parity on real audio is established per fixture only (Section 8.14).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -430,7 +430,9 @@ impl DevlBackend for NemotronTranscribeBackend {
         if !fed.is_empty() {
             history
                 .extend(fed.len(), |_| {
-                    let out = d.forward(&d.embed(fed)?, &mut state)?;
+                    // Stepped numerics: each row equals the decode step that feeds the same
+                    // ids, and does not depend on the rows after it.
+                    let out = d.forward_steps(&d.embed(fed)?, &mut state)?;
                     logits.push(d.logits(&out.hidden)?);
                     Ok::<_, NemotronError>((state.mamba_states(), out.inputs))
                 })

@@ -7,6 +7,8 @@
 //! - a prefill split into two multi-token forwards against one forward,
 //! - replay restoration: snapshot at `P`, step, replay the recorded inputs, and compare with a
 //!   stepped state bit for bit, also through `devl_core::ReplayHistory`,
+//! - the stepped multi-position forward against single-token steps, bit for bit, across
+//!   row-tile boundaries, and its independence of the rows after a position,
 //! - input and state boundary errors.
 //!
 //! In F32 the chunked scan and the recurrent step are equal in exact arithmetic, so they are
@@ -18,7 +20,7 @@ use std::num::NonZeroUsize;
 use candle_core::{DType, Device, Tensor};
 use devl_candle::nemotron_transcribe::{
     DecoderState, LayerState, MambaState, NemotronDecoder, NemotronError, NemotronTextConfig,
-    StepInputs, TextBlockKind,
+    ROW_TILE, StepInputs, TextBlockKind,
 };
 use devl_core::ReplayHistory;
 
@@ -315,6 +317,114 @@ fn replay_restores_the_stepped_state_bit_for_bit() {
     }
 }
 
+/// Bits of every replay input row, in position and block order.
+fn input_bits(inputs: &[StepInputs]) -> Vec<Vec<u32>> {
+    inputs
+        .iter()
+        .flat_map(|s| s.0.iter().flat_map(|r| [bits(&r.xbc), bits(&r.dt)]))
+        .collect()
+}
+
+/// `forward_steps` over `n` positions equals `n` single-token forwards bit for bit (outputs,
+/// state, replay inputs), and a row does not depend on the rows fed after it.
+fn check_forward_steps(d: &NemotronDecoder) {
+    let prompt = ids(6);
+    let mut prefilled = d.new_state().unwrap();
+    d.forward(&d.embed(&prompt).unwrap(), &mut prefilled)
+        .unwrap();
+    let tokens: Vec<u32> = (0..2 * ROW_TILE + 3)
+        .map(|i| ((i * 7 + 3) % 40) as u32)
+        .collect();
+    let mut stepped = prefilled.clone();
+    let mut step_hidden = Vec::new();
+    let mut step_inputs = Vec::new();
+    for &t in &tokens {
+        let out = d.forward(&d.embed(&[t]).unwrap(), &mut stepped).unwrap();
+        step_hidden.push(bits(&out.hidden));
+        step_inputs.extend(out.inputs);
+    }
+    for n in [1, 2, ROW_TILE - 1, ROW_TILE, ROW_TILE + 1, tokens.len()] {
+        let mut state = prefilled.clone();
+        let out = d
+            .forward_steps(&d.embed(&tokens[..n]).unwrap(), &mut state)
+            .unwrap();
+        for (t, step) in step_hidden.iter().enumerate().take(n) {
+            assert_eq!(
+                &bits(&out.hidden.narrow(0, t, 1).unwrap()),
+                step,
+                "n {n} position {t}"
+            );
+        }
+        assert_eq!(
+            input_bits(&out.inputs),
+            input_bits(&step_inputs[..n]),
+            "n {n}"
+        );
+        let mut reference = prefilled.clone();
+        for &t in &tokens[..n] {
+            d.forward(&d.embed(&[t]).unwrap(), &mut reference).unwrap();
+        }
+        assert_states_bitwise_equal(&state, &reference);
+        // A different suffix after position 3 leaves rows 0..=3 unchanged.
+        if n > 4 {
+            let mut other = tokens[..n].to_vec();
+            for (i, t) in other.iter_mut().enumerate().skip(4) {
+                *t = ((i * 11 + 5) % 40) as u32;
+            }
+            assert_ne!(other, tokens[..n]);
+            let mut state = prefilled.clone();
+            let alt = d
+                .forward_steps(&d.embed(&other).unwrap(), &mut state)
+                .unwrap();
+            assert_eq!(
+                bits(&alt.hidden.narrow(0, 0, 4).unwrap()),
+                bits(&out.hidden.narrow(0, 0, 4).unwrap()),
+                "n {n}"
+            );
+        }
+    }
+    let mut empty = d.new_state().unwrap();
+    assert!(matches!(
+        d.forward_steps(&d.embed(&[1]).unwrap(), &mut empty),
+        Err(NemotronError::InvalidState(_))
+    ));
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn stepped_forward_equals_single_token_steps_bit_for_bit() {
+    check_forward_steps(&decoder());
+}
+
+#[test]
+fn replay_of_stepped_forward_inputs_is_bitwise() {
+    let d = decoder();
+    let mut state = d.new_state().unwrap();
+    d.forward_ids(&ids(6), &mut state).unwrap();
+    let snapshot = state.clone();
+    let tokens = [5u32, 17, 2, 33, 9, 30, 1];
+    let mut stepped = vec![state.clone()];
+    let mut s = state.clone();
+    for &t in &tokens {
+        d.forward_ids(&[t], &mut s).unwrap();
+        stepped.push(s.clone());
+    }
+    let out = d
+        .forward_steps(&d.embed(&tokens).unwrap(), &mut state)
+        .unwrap();
+    for m in 0..=tokens.len() {
+        let mut restored = state.clone();
+        restored
+            .restore(
+                d.advance_mamba(&snapshot.mamba_states(), &out.inputs[..m])
+                    .unwrap(),
+                6 + m,
+            )
+            .unwrap();
+        assert_states_bitwise_equal(&restored, &stepped[m]);
+    }
+}
+
 #[test]
 fn replay_history_rollback_and_branch_match_fresh_decoding() {
     let d = decoder();
@@ -506,4 +616,5 @@ fn bf16_cuda_paths_run_and_replay_is_bitwise() {
         let (b, _) = d.forward_ids(&[21], &mut stepped[m].clone()).unwrap();
         assert_eq!(bits(&a), bits(&b));
     }
+    check_forward_steps(&d);
 }

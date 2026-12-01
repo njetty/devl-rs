@@ -42,8 +42,8 @@ pub use config::{
     encoder_frame_count, feature_frame_count, padded_feature_frames,
 };
 pub use decoder::{
-    DecoderState, ForwardOutput, LayerState, MambaInputs, MambaState, NemotronDecoder, StepInputs,
-    argmax,
+    DecoderState, ForwardOutput, LayerState, MambaInputs, MambaState, NemotronDecoder, ROW_TILE,
+    StepInputs, argmax,
 };
 pub use frontend::{MAX_SAMPLES, MIN_SAMPLES, NemotronFeatures, NemotronFrontend, SAMPLE_RATE_HZ};
 pub use model::{GreedyOutput, NemotronTranscribeModel, top_two_margin};

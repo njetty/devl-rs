@@ -19,6 +19,11 @@
 //!    rejected suffix and a replay rollback at a known position, plus a seeded complete draft
 //!    and a seeded prefix without the stop id.
 //!
+//! Then the verification rows themselves are checked bit for bit (5): the logits of a
+//! verification of the reference draft equal the logits of the `decode_step`s of (2), and
+//! drafts that share a prefix with it but differ after it (a wrong id, or a shorter draft)
+//! give identical logits over the shared prefix.
+//!
 //! Rollbacks are read from a recording wrapper and printed, so a passing run shows which
 //! paths ran. On a mismatch the first differing index, both ids, the Rust top-2 margin, and the
 //! upstream top-2 margin are printed before the test fails. Weights, audio, and reference files
@@ -262,14 +267,15 @@ fn pinned_checkpoint_backend_matches_upstream_on_offline_streaming_and_rollback_
     let first = backend.verify_draft(&enc, &mut kv, &[]).unwrap();
     assert_eq!(kv.generated_len(), 0);
     let mut ids = vec![first.argmax_tokens[0]];
-    let mut margins = vec![margin(&first.logits.unwrap()[0])];
+    let mut step_logits = first.logits.unwrap();
     while !backend.is_eos_token(*ids.last().unwrap()) && ids.len() < MAX_NEW_TOKENS {
         let s = backend
             .decode_step(&enc, &mut kv, *ids.last().unwrap())
             .unwrap();
         ids.push(s.token);
-        margins.push(margin(&s.logits.unwrap()));
+        step_logits.push(s.logits.unwrap());
     }
+    let margins: Vec<f32> = step_logits.iter().map(|l| margin(l)).collect();
     println!(
         "[2] backend offline (empty draft, then decode_step): {} ids in {:.1} s",
         ids.len(),
@@ -282,7 +288,7 @@ fn pinned_checkpoint_backend_matches_upstream_on_offline_streaming_and_rollback_
         ids, offline.ids,
         "backend offline differs from the Rust driver"
     );
-    drop((enc, kv));
+    drop(kv);
 
     // 3. Streaming sessions.
     for promotion in [false, true] {
@@ -390,6 +396,58 @@ fn pinned_checkpoint_backend_matches_upstream_on_offline_streaming_and_rollback_
             assert!(log.rollbacks[0].replayed());
         }
     }
+
+    // 5. Verification rows: equal to decode steps, independent of the draft suffix.
+    let row_bits = |rows: &[Vec<f32>]| -> Vec<Vec<u32>> {
+        rows.iter()
+            .map(|r| r.iter().map(|v| v.to_bits()).collect())
+            .collect()
+    };
+    let verify_rows = |draft: &[TokenId]| {
+        let mut kv = backend.new_kv_cache().unwrap();
+        let t = Instant::now();
+        let out = backend.verify_draft(&enc, &mut kv, draft).unwrap();
+        (out.logits.unwrap(), t.elapsed().as_secs_f32())
+    };
+    if ids == r.ids {
+        let (full, secs) = verify_rows(&r.ids);
+        let equal = row_bits(&full) == row_bits(&step_logits);
+        println!(
+            "[5] verification of the {}-id reference draft ({secs:.2} s including the prompt \
+             prefill): logits equal to the decode steps of [2] bit for bit: {equal}",
+            r.ids.len()
+        );
+        if !equal {
+            failures.push("verification rows differ from decode steps");
+        }
+        let mut variants: Vec<(String, usize, Vec<TokenId>)> = REJECT_AT
+            .iter()
+            .map(|&at| {
+                let mut d = r.ids.clone();
+                d[at] = if d[at] == 1_000 { 1_001 } else { 1_000 };
+                (format!("wrong id at {at}"), at, d)
+            })
+            .collect();
+        for len in [19, 30] {
+            variants.push((format!("prefix of {len}"), len - 1, r.ids[..len].to_vec()));
+        }
+        for (label, shared, draft) in variants {
+            let (rows, secs) = verify_rows(&draft);
+            // Row i depends on draft[..i]: rows 0..=shared see identical inputs.
+            let equal = row_bits(&rows[..=shared]) == row_bits(&full[..=shared]);
+            println!(
+                "    {label}: {} rows in {secs:.2} s, rows 0..={shared} equal to the reference \
+                 draft bit for bit: {equal}",
+                rows.len()
+            );
+            if !equal {
+                failures.push("verification rows depend on the draft suffix");
+            }
+        }
+    } else {
+        failures.push("verification rows not compared: backend offline differs");
+    }
+    drop(enc);
 
     println!("MemAvailable at end: {} KiB", available_kib());
     assert!(failures.is_empty(), "token mismatches: {failures:?}");

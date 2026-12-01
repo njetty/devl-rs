@@ -10,7 +10,8 @@
 //!   `softplus(dt + dt_bias)` in the model dtype, clamped below at `time_step_min`; the scan
 //!   runs in F32 over chunks of `chunk_size` positions; the gated RMSNorm takes the F32 scan
 //!   output and its weight product stays F32 until the cast before `out_proj`.
-//! - **Recurrent step** for one token with an existing state. `dt` is not clamped; `dt * B`
+//! - **Recurrent step** for one token with an existing state, and for every position of
+//!   [`NemotronDecoder::forward_steps`]. `dt` is not clamped; `dt * B`
 //!   and `dt * B * x` are rounded to the model dtype; the F32 state is updated as
 //!   `state * exp(dt A) + dBx`, rounded to the model dtype for the `C` contraction; the `D`
 //!   skip term and the gated-norm weight product are in the model dtype.
@@ -22,12 +23,22 @@
 //! dtype before the value product, close to the fused SDPA kernels upstream selected. No claim of
 //! bit equality with the upstream CUDA kernels is made; Section 8.13 records measured differences.
 //!
+//! Stepped path: a single-token forward and [`NemotronDecoder::forward_steps`] share one
+//! implementation. Every matrix product with weights (projections, router, routed and shared
+//! experts, head) runs in tiles of exactly [`ROW_TILE`] rows, because GEMM kernels select their
+//! reduction order from the row count; the Mamba-2 recurrence and the attention scores run
+//! position by position. A row's result therefore does not depend on how many positions are fed
+//! together or on their contents, and `forward_steps` over `n` positions equals `n`
+//! single-token forwards bit for bit (Section 8.14). The chunked path (prompt prefill) keeps
+//! upstream's whole-sequence products.
+//!
 //! State: every Mamba-2 block keeps the last `conv_kernel` pre-convolution `xBC` rows and the F32
 //! recurrent state; attention blocks keep keys and values. Candle tensors are immutable, so a
 //! [`DecoderState`] clone is a snapshot. Each forward also returns the per-position replay inputs
 //! ([`StepInputs`]: the pre-convolution `xBC` row and the raw `dt` row of every Mamba-2 block).
 //! [`NemotronDecoder::advance_mamba`] reapplies them with the recurrent step, which is the same
-//! code the single-token path runs, so a replayed state equals a stepped state bit for bit.
+//! code the stepped path runs, so a replayed state equals a stepped state bit for bit when the
+//! rows come from the stepped path.
 
 use candle_core::{D, DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module};
@@ -64,6 +75,54 @@ fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> candle_core::Result<Tensor
     normed
         .broadcast_mul(&weight.to_dtype(DType::F32)?)?
         .to_dtype(x.dtype())
+}
+
+/// Rows per matrix product on the stepped path (see [`NemotronDecoder::forward_steps`]).
+///
+/// GEMM kernels choose their tiling and reduction order from the problem shape, so the bits of
+/// one output row depend on how many rows are multiplied together (Section 8.14). Feeding every
+/// product on the stepped path in tiles of exactly this many rows (the last tile zero-padded)
+/// makes each row's result independent of the other rows and of the number of positions fed.
+pub const ROW_TILE: usize = 16;
+
+/// Apply the row-wise product `f` to `x` (`[rows, ...]`) in zero-padded tiles of [`ROW_TILE`]
+/// rows and concatenate the results.
+fn row_tiles(
+    x: &Tensor,
+    f: impl Fn(&Tensor) -> candle_core::Result<Tensor>,
+) -> candle_core::Result<Tensor> {
+    let rows = x.dim(0)?;
+    let mut outs = Vec::with_capacity(rows.div_ceil(ROW_TILE));
+    let mut start = 0;
+    while start < rows {
+        let n = ROW_TILE.min(rows - start);
+        let tile = if n == ROW_TILE {
+            x.narrow(0, start, n)?
+        } else {
+            let mut pad = x.dims().to_vec();
+            pad[0] = ROW_TILE - n;
+            Tensor::cat(
+                &[
+                    &x.narrow(0, start, n)?,
+                    &Tensor::zeros(pad, x.dtype(), x.device())?,
+                ],
+                0,
+            )?
+        };
+        outs.push(f(&tile)?.narrow(0, 0, n)?);
+        start += n;
+    }
+    Tensor::cat(&outs, 0)
+}
+
+/// A row-wise product, tiled with [`row_tiles`] on the stepped path and applied to all rows at
+/// once on the chunked path.
+fn rows_maybe_tiled(
+    tiled: bool,
+    x: &Tensor,
+    f: impl Fn(&Tensor) -> candle_core::Result<Tensor>,
+) -> candle_core::Result<Tensor> {
+    if tiled { row_tiles(x, f) } else { f(x) }
 }
 
 /// Recurrent and convolution state of one Mamba-2 block.
@@ -451,21 +510,48 @@ impl NemotronDecoder {
     }
 
     /// Final norm and head on `[rows, hidden]` block output, giving `[rows, vocab]` logits in
-    /// the model dtype.
+    /// the model dtype. The head runs in [`ROW_TILE`]-row tiles, so a row's logits do not
+    /// depend on how many rows are evaluated together.
     pub fn logits(&self, hidden: &Tensor) -> Result<Tensor, NemotronError> {
-        Ok(self.lm_head.forward(&self.final_norm(hidden)?)?)
+        Ok(row_tiles(&self.final_norm(hidden)?, |t| {
+            self.lm_head.forward(t)
+        })?)
     }
 
     /// Feed `embeds` (`[len, hidden]`) after the positions already in `state`.
     ///
-    /// The Mamba-2 blocks use the recurrent step for one token with an existing state and the
-    /// chunked scan otherwise, as upstream. `state` is replaced only on success.
+    /// One token with an existing state takes the stepped path (as
+    /// [`forward_steps`](Self::forward_steps)); anything else takes the chunked path, as
+    /// upstream. `state` is replaced only on success.
     pub fn forward(
         &self,
         embeds: &Tensor,
         state: &mut DecoderState,
     ) -> Result<ForwardOutput, NemotronError> {
-        self.forward_inner(embeds, state, None)
+        let stepped = embeds.dim(0)? == 1 && state.len > 0;
+        self.forward_inner(embeds, state, stepped, None)
+    }
+
+    /// Feed `embeds` (`[len, hidden]`) after the positions already in `state` (at least one)
+    /// with the numerics of `len` consecutive single-token steps.
+    ///
+    /// The result equals `len` calls of [`forward`](Self::forward) with one row each, bit for
+    /// bit (outputs, state, and replay inputs), and a row's output does not depend on the rows
+    /// after it. Matrix products with weights (projections, router, experts) still run once
+    /// over all rows, in [`ROW_TILE`]-row tiles; the Mamba-2 recurrence and the attention scores
+    /// run position by position on the batched projections. `state` is replaced only on
+    /// success.
+    pub fn forward_steps(
+        &self,
+        embeds: &Tensor,
+        state: &mut DecoderState,
+    ) -> Result<ForwardOutput, NemotronError> {
+        if state.len == 0 {
+            return Err(NemotronError::InvalidState(
+                "stepped forward needs a prefilled state".into(),
+            ));
+        }
+        self.forward_inner(embeds, state, true, None)
     }
 
     /// [`forward`](Self::forward) that also returns the output of every block (`[len, hidden]`
@@ -476,7 +562,8 @@ impl NemotronDecoder {
         state: &mut DecoderState,
     ) -> Result<(ForwardOutput, Vec<Tensor>), NemotronError> {
         let mut trace = Vec::with_capacity(self.blocks.len());
-        let out = self.forward_inner(embeds, state, Some(&mut trace))?;
+        let stepped = embeds.dim(0)? == 1 && state.len > 0;
+        let out = self.forward_inner(embeds, state, stepped, Some(&mut trace))?;
         Ok((out, trace))
     }
 
@@ -502,7 +589,7 @@ impl NemotronDecoder {
             (Mixer::Mamba(m), LayerState::Mamba(s)) => {
                 self.mamba_chunked(m, s, &m.in_proj.forward(&h)?)?.0
             }
-            (Mixer::Moe(m), _) => self.moe(m, &h)?,
+            (Mixer::Moe(m), _) => self.moe(m, &h, false)?,
             (Mixer::Attention(a), _) => self.attention(a, &h, None, 0)?.0,
             _ => return Err(NemotronError::InvalidState("block kind mismatch".into())),
         };
@@ -518,6 +605,7 @@ impl NemotronDecoder {
         &self,
         embeds: &Tensor,
         state: &mut DecoderState,
+        stepped: bool,
         mut trace: Option<&mut Vec<Tensor>>,
     ) -> Result<ForwardOutput, NemotronError> {
         let (len, width) = embeds.dims2()?;
@@ -533,7 +621,6 @@ impl NemotronDecoder {
                 "state does not belong to this decoder".into(),
             ));
         }
-        let step_path = len == 1 && state.len > 0;
         let mut x = embeds.to_dtype(self.dtype)?;
         let mut layers = Vec::with_capacity(self.blocks.len());
         let mut per_layer_inputs = Vec::new();
@@ -541,11 +628,15 @@ impl NemotronDecoder {
             let h = rms_norm(&x, &block.norm, self.cfg.norm_eps)?;
             let (out, new_layer) = match (&block.mixer, layer) {
                 (Mixer::Mamba(m), LayerState::Mamba(s)) => {
-                    let projected = m.in_proj.forward(&h)?;
-                    let (out, new) = if step_path {
-                        self.mamba_step(m, s, &projected)?
+                    let (projected, out, new) = if stepped {
+                        let projected = row_tiles(&h, |t| m.in_proj.forward(t))?;
+                        let (normed, new) = self.mamba_stepped(m, s, &projected)?;
+                        let out = row_tiles(&normed, |t| m.out_proj.forward(t))?;
+                        (projected, out, new)
                     } else {
-                        self.mamba_chunked(m, s, &projected)?
+                        let projected = m.in_proj.forward(&h)?;
+                        let (out, new) = self.mamba_chunked(m, s, &projected)?;
+                        (projected, out, new)
                     };
                     let c = &self.cfg;
                     per_layer_inputs.push((
@@ -554,9 +645,13 @@ impl NemotronDecoder {
                     ));
                     (out, LayerState::Mamba(new))
                 }
-                (Mixer::Moe(m), LayerState::Moe) => (self.moe(m, &h)?, LayerState::Moe),
+                (Mixer::Moe(m), LayerState::Moe) => (self.moe(m, &h, stepped)?, LayerState::Moe),
                 (Mixer::Attention(a), LayerState::Attention(kv)) => {
-                    let (out, kv) = self.attention(a, &h, kv.as_ref(), state.len)?;
+                    let (out, kv) = if stepped {
+                        self.attention_stepped(a, &h, kv.as_ref(), state.len)?
+                    } else {
+                        self.attention(a, &h, kv.as_ref(), state.len)?
+                    };
                     (out, LayerState::Attention(Some(kv)))
                 }
                 _ => {
@@ -625,7 +720,6 @@ impl NemotronDecoder {
                 mambas.len()
             )));
         }
-        let mut current = states.to_vec();
         for (pos, step) in inputs.iter().enumerate() {
             if step.0.len() != mambas.len() {
                 return Err(NemotronError::InvalidState(format!(
@@ -634,9 +728,19 @@ impl NemotronDecoder {
                     mambas.len()
                 )));
             }
-            for ((m, s), row) in mambas.iter().zip(current.iter_mut()).zip(&step.0) {
-                *s = self.mamba_step_state(m, s, &row.xbc, &row.dt)?.0;
-            }
+        }
+        if inputs.is_empty() {
+            return Ok(states.to_vec());
+        }
+        // Blocks are independent given their inputs; each replays all positions at once with the
+        // recurrence the stepped path runs.
+        let mut current = Vec::with_capacity(states.len());
+        for (i, (m, s)) in mambas.iter().zip(states).enumerate() {
+            let xbc: Vec<&Tensor> = inputs.iter().map(|step| &step.0[i].xbc).collect();
+            let dt: Vec<&Tensor> = inputs.iter().map(|step| &step.0[i].dt).collect();
+            let xbc = Tensor::cat(&xbc, 0)?;
+            let dt = Tensor::cat(&dt, 0)?;
+            current.push(self.mamba_recurrence(m, s, &xbc, &dt, false)?.0);
         }
         Ok(current)
     }
@@ -667,15 +771,22 @@ impl NemotronDecoder {
         Ok((out, full.narrow(0, total - k, k)?))
     }
 
-    /// Recurrent update of one Mamba-2 block for one position. Returns the new state, the
-    /// post-convolution `x`, `C` rows, and the softplus `dt` needed by the output path.
-    fn mamba_step_state(
+    /// Recurrent update of one Mamba-2 block over `len` positions (`xbc` `[len, conv_dim]`,
+    /// `dt_raw` `[len, heads]`). Returns the state after the last position, the post-convolution
+    /// `x` rows `[len, heads, head_dim]`, and, if `want_y`, the `C` contractions
+    /// `[len, heads, head_dim]`.
+    ///
+    /// Everything except the state recurrence and the `C` contraction is elementwise and is
+    /// evaluated for all rows at once; those two run position by position with the same
+    /// operations and shapes for any `len`, so a row's result does not depend on `len`.
+    fn mamba_recurrence(
         &self,
         m: &Mamba,
         state: &MambaState,
         xbc: &Tensor,
         dt_raw: &Tensor,
-    ) -> candle_core::Result<(MambaState, Tensor, Tensor)> {
+        want_y: bool,
+    ) -> candle_core::Result<(MambaState, Tensor, Option<Tensor>)> {
         let c = &self.cfg;
         let (heads, hd, n, groups) = (
             c.mamba_num_heads,
@@ -684,32 +795,50 @@ impl NemotronDecoder {
             c.n_groups,
         );
         let rep = heads / groups;
+        let len = xbc.dim(0)?;
         let (conv_out, conv) = self.conv(m, &state.conv, xbc)?;
         let x = conv_out
             .narrow(1, 0, c.mamba_inner())?
-            .reshape((heads, hd))?;
-        let b = conv_out
-            .narrow(1, c.mamba_inner(), groups * n)?
-            .reshape((groups, 1, n))?;
-        let cm = conv_out
-            .narrow(1, c.mamba_inner() + groups * n, groups * n)?
-            .reshape((groups, 1, n))?;
-        let expand = |t: Tensor| -> candle_core::Result<Tensor> {
-            t.broadcast_as((groups, rep, n))?.reshape((heads, n))
+            .reshape((len, heads, hd))?;
+        let per_head = |t: Tensor| -> candle_core::Result<Tensor> {
+            t.reshape((len, groups, 1, n))?
+                .broadcast_as((len, groups, rep, n))?
+                .reshape((len, heads, n))
         };
-        let b = expand(b)?;
-        let cm = expand(cm)?;
-        let dt = (dt_raw.reshape(heads)? + &m.dt_bias)?;
+        let b = per_head(conv_out.narrow(1, c.mamba_inner(), groups * n)?)?;
+        let cm = per_head(conv_out.narrow(1, c.mamba_inner() + groups * n, groups * n)?)?;
+        let dt = dt_raw.broadcast_add(&m.dt_bias)?;
         let dt = f32_act(&dt, softplus_f32)?;
-        let da = (dt.to_dtype(DType::F32)? * &m.a)?.exp()?;
-        let db = b.broadcast_mul(&dt.unsqueeze(1)?)?;
-        let dbx = db.unsqueeze(1)?.broadcast_mul(&x.unsqueeze(2)?)?;
-        let ssm =
-            (state.ssm.broadcast_mul(&da.reshape((heads, 1, 1))?)? + dbx.to_dtype(DType::F32)?)?;
-        Ok((MambaState { conv, ssm }, x, cm))
+        let da = dt.to_dtype(DType::F32)?.broadcast_mul(&m.a)?.exp()?;
+        let db = b.broadcast_mul(&dt.unsqueeze(2)?)?;
+        let dbx = db
+            .unsqueeze(2)?
+            .broadcast_mul(&x.unsqueeze(3)?)?
+            .to_dtype(DType::F32)?;
+        let mut ssm = state.ssm.clone();
+        let mut ys = Vec::with_capacity(if want_y { len } else { 0 });
+        for t in 0..len {
+            ssm = (ssm.broadcast_mul(&da.get(t)?.reshape((heads, 1, 1))?)? + dbx.get(t)?)?;
+            if want_y {
+                // State rounded to the model dtype for the C contraction.
+                ys.push(
+                    ssm.to_dtype(self.dtype)?
+                        .matmul(&cm.get(t)?.unsqueeze(2)?)?
+                        .squeeze(2)?,
+                );
+            }
+        }
+        let y = if want_y {
+            Some(Tensor::stack(&ys, 0)?)
+        } else {
+            None
+        };
+        Ok((MambaState { conv, ssm }, x, y))
     }
 
-    fn mamba_step(
+    /// Stepped Mamba-2 mixer on `projected` (`[len, in_proj_dim]`): returns the gated, normed
+    /// rows `[len, inner]` that enter `out_proj`, and the new state.
+    fn mamba_stepped(
         &self,
         m: &Mamba,
         state: &MambaState,
@@ -717,22 +846,18 @@ impl NemotronDecoder {
     ) -> candle_core::Result<(Tensor, MambaState)> {
         let c = &self.cfg;
         let inner = c.mamba_inner();
+        let len = projected.dim(0)?;
         let gate = projected.narrow(1, 0, inner)?;
         let xbc = projected.narrow(1, inner, c.conv_dim())?;
         let dt = projected.narrow(1, inner + c.conv_dim(), c.mamba_num_heads)?;
-        let (new, x, cm) = self.mamba_step_state(m, state, &xbc, &dt)?;
-        // State rounded to the model dtype for the C contraction.
-        let y = new
-            .ssm
-            .to_dtype(self.dtype)?
-            .matmul(&cm.unsqueeze(2)?)?
-            .squeeze(2)?;
-        let y = (y + x.broadcast_mul(&m.d.unsqueeze(1)?)?)?.reshape((1, inner))?;
+        let (new, x, y) = self.mamba_recurrence(m, state, &xbc, &dt, true)?;
+        let y = y.expect("requested");
+        let y = (y + x.broadcast_mul(&m.d.reshape((1, c.mamba_num_heads, 1))?)?)?
+            .reshape((len, inner))?;
         // Gated norm on model-dtype input: normalized values and the weight product are both
         // rounded to the model dtype.
         let normed = self.gated_norm(&y, &gate)?.to_dtype(self.dtype)?;
-        let out = normed.broadcast_mul(&m.norm_weight)?;
-        Ok((m.out_proj.forward(&out)?, new))
+        Ok((normed.broadcast_mul(&m.norm_weight)?, new))
     }
 
     /// Group-wise RMSNorm of `y * silu(gate)` in F32 (no weight).
@@ -864,11 +989,16 @@ impl NemotronDecoder {
         ))
     }
 
-    fn moe(&self, m: &Moe, h: &Tensor) -> Result<Tensor, NemotronError> {
+    /// Experts mixer. With `tiled`, every product runs in [`ROW_TILE`]-row tiles: routed
+    /// experts per expert over the rows routed to it, so a row's result does not depend on which
+    /// other rows share its experts.
+    fn moe(&self, m: &Moe, h: &Tensor, tiled: bool) -> Result<Tensor, NemotronError> {
         let c = &self.cfg;
         let (len, hidden) = h.dims2()?;
         let k = c.num_experts_per_tok;
-        let scores = candle_nn::ops::sigmoid(&h.to_dtype(DType::F32)?.matmul(&m.router.t()?)?)?;
+        let router = m.router.t()?;
+        let logits = rows_maybe_tiled(tiled, &h.to_dtype(DType::F32)?, |t| t.matmul(&router))?;
+        let scores = candle_nn::ops::sigmoid(&logits)?;
         let host = scores.to_vec2::<f32>()?;
         // Per expert: (token, slot, weight).
         let mut assigned: Vec<Vec<(u32, u32, f32)>> = vec![Vec::new(); c.n_routed_experts];
@@ -901,9 +1031,10 @@ impl NemotronDecoder {
             let weights: Vec<f32> = rows.iter().map(|r| r.2).collect();
             let idx = Tensor::from_vec(tokens, rows.len(), &self.device)?;
             let xe = h.index_select(&idx, 0)?;
-            let up = xe.matmul(&m.up.i(e)?)?;
-            let act = f32_act(&up, relu_squared_f32)?;
-            let down = act.matmul(&m.down.i(e)?)?;
+            let (w_up, w_down) = (m.up.i(e)?, m.down.i(e)?);
+            let down = rows_maybe_tiled(tiled, &xe, |t| {
+                f32_act(&t.matmul(&w_up)?, relu_squared_f32)?.matmul(&w_down)
+            })?;
             let w = Tensor::from_vec(weights, (rows.len(), 1), &self.device)?;
             let weighted = down.to_dtype(DType::F32)?.broadcast_mul(&w)?;
             let slots = Tensor::from_vec(slots, rows.len(), &self.device)?;
@@ -913,10 +1044,66 @@ impl NemotronDecoder {
             .reshape((len, k, hidden))?
             .sum(1)?
             .to_dtype(self.dtype)?;
-        let shared = m
-            .shared_down
-            .forward(&f32_act(&m.shared_up.forward(h)?, relu_squared_f32)?)?;
+        let shared = rows_maybe_tiled(tiled, h, |t| {
+            m.shared_down
+                .forward(&f32_act(&m.shared_up.forward(t)?, relu_squared_f32)?)
+        })?;
         Ok((routed + shared)?)
+    }
+
+    /// Stepped attention: projections over all rows in [`ROW_TILE`]-row tiles, then the scores
+    /// and value product of each position over the keys up to and including it, with the shapes
+    /// of a single-token step.
+    fn attention_stepped(
+        &self,
+        a: &Attention,
+        h: &Tensor,
+        past: Option<&(Tensor, Tensor)>,
+        past_len: usize,
+    ) -> Result<(Tensor, (Tensor, Tensor)), NemotronError> {
+        let c = &self.cfg;
+        let (nh, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
+        let rep = nh / nkv;
+        let len = h.dim(0)?;
+        let heads = |y: Tensor, count: usize| -> candle_core::Result<Tensor> {
+            y.reshape((len, count, hd))?.transpose(0, 1)?.contiguous()
+        };
+        let q = heads(row_tiles(h, |t| a.q.forward(t))?, nh)?;
+        let k = heads(row_tiles(h, |t| a.k.forward(t))?, nkv)?;
+        let v = heads(row_tiles(h, |t| a.v.forward(t))?, nkv)?;
+        let (k, v) = match past {
+            Some((pk, pv)) => (Tensor::cat(&[pk, &k], 1)?, Tensor::cat(&[pv, &v], 1)?),
+            None => (k, v),
+        };
+        let total = k.dim(1)?;
+        if total != past_len + len {
+            return Err(NemotronError::InvalidState(format!(
+                "attention cache holds {} positions, state length is {past_len}",
+                total - len
+            )));
+        }
+        let scale = (hd as f64).powf(-0.5);
+        let mut ctx = Vec::with_capacity(len);
+        for t in 0..len {
+            let visible = past_len + t + 1;
+            // Query head `kv * rep + r` uses key/value head `kv`.
+            let qt = q
+                .narrow(1, t, 1)?
+                .contiguous()?
+                .reshape((nkv, rep, hd))?
+                .to_dtype(DType::F32)?;
+            let kt = k
+                .narrow(1, 0, visible)?
+                .to_dtype(DType::F32)?
+                .transpose(1, 2)?
+                .contiguous()?;
+            let scores = (qt.matmul(&kt)? * scale)?;
+            let probs = candle_nn::ops::softmax_last_dim(&scores)?.to_dtype(self.dtype)?;
+            let vt = v.narrow(1, 0, visible)?.contiguous()?;
+            ctx.push(probs.matmul(&vt)?.reshape((1, nh * hd))?);
+        }
+        let ctx = Tensor::cat(&ctx, 0)?;
+        Ok((row_tiles(&ctx, |t| a.o.forward(t))?, (k, v)))
     }
 
     fn attention(
