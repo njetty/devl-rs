@@ -21,7 +21,8 @@ pub use backend::{
     BatchResult, DecodeRow, DevlBackend, StepOutput, TokenId, VerifyOutput, VerifyRow,
 };
 pub use scheduler::{
-    JobPermit, JobPriority, PriorityScheduler, ScheduledJob, SchedulerConfig, StreamId,
+    BatchJobStatus, BatchScheduler, BatchSchedulerConfig, BatchSubmitError, JobPermit, JobPriority,
+    PriorityScheduler, ScheduledJob, SchedulerConfig, StreamId,
 };
 pub use session::{
     BatchError, CommitResult, DevlError, DevlSession, DraftOutcome, DraftResult, SessionConfig,

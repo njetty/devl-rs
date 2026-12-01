@@ -1053,7 +1053,23 @@ fallback. An opted-in backend implements the corresponding `verify_batch` or
 counts surface as per-session `BatchError` values for the affected dispatch.
 Other failures retain their underlying `DevlError` as a row error.
 
-### 7.4 Admission, priority, and collection delay (planned)
+### 7.4 Admission, priority, and collection delay
+
+Core provides the opt-in `BatchScheduler` for pass admission. Its bounds cover
+queued jobs, active passes, active drafts, and the selected batch size. Submit
+with a caller-supplied compatibility key, or omit it for immediate scalar
+admission when runnable. The scheduler keeps the collection candidates in the
+queues, with no session ownership or active permits until selection. Selection
+checks priority, FIFO order, keys, and stream occupancy under the submission
+lock. A full queue returns the payload to the caller for backpressure.
+Cancelling or shutting down invalidates owned jobs by stream and sequence
+without releasing their permits. An accepted commit records a sticky yield
+request for each admitted draft.
+
+The following operation dispatch and coordinator rules are planned. Admission
+does not drive the session batch entry points in §7.1. Their whole-pass execution
+cannot yield between model operations. A stage dispatcher must use the recorded
+job status and serialize each operation's dispatch decision with submissions.
 
 Core owns job admission and stage dispatch. Preserve FIFO commit admission by
 submission sequence and the existing draft coalescing and concurrency cap.
