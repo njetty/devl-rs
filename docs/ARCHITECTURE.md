@@ -955,3 +955,227 @@ Cache paths exercised by the streaming runs (drafts every 2 s of buffered audio,
 - The streaming path here is the offline-exact DEVL protocol. The upstream vLLM streaming heuristic (6.12) is not compared.
 - The drafts are taken at a fixed 2 s cadence and are not a model of server endpointing, which belongs to `devl-server`.
 - The reference records the token ids from `generate`, not the post-processed text of `parse_asr_output`.
+
+---
+
+## 7. Dynamic Verification and Resumed Decode (Planned for v0.3.0)
+
+### 7.1 Execution boundary and scalar compatibility
+
+Dynamic batching groups ready inference operations from independent streams. Each
+dispatch contains either verification rows or single-token resumed decode rows of
+one priority. Audio encoding and KV rollback stay per row. Checkpoint promotion
+still completes in core without a model call when the scalar promotion conditions
+hold.
+
+Batching is opt-in. Disabled batching and a maximum batch size of one use the
+existing scalar execution path, including its preemption checkpoints, without
+a collection delay. Keep existing `DevlBackend` implementations and
+`DevlSession` entry points source compatible.
+Use an optional backend capability for each operation so a backend can batch
+verification, decode, both, or neither. The facade only re-exports. The same
+core state transitions drive scalar and batched execution, including prefix
+matching, rollback selection, EOS, token limits, checkpoint promotion, and result
+accounting. The coordinator supplies stream admission, pending audio, and
+transport events. Backends implement inference and row packing.
+
+### 7.2 Row input, state, and results
+
+Each admitted job has one continuation identified by stream and scheduler
+sequence. It owns the pass's audio snapshot boundary, encoding, KV cache,
+capped prior draft, output prefix and counters, token limit, and next operation.
+Each row borrows its encoding and has exclusive access to its own KV cache.
+Shared model weights can be immutable. A stream contributes at most one row per
+dispatch and has at most one executing pass.
+
+| Operation | Row input | Successful row result and state |
+| --- | --- | --- |
+| Verify | Encoding, fresh KV, capped draft of length `k` | `VerifyOutput` with `max(k, 1)` argmaxes and KV containing the logical prompt of length `P` plus `max(k - 1, 0)` generated positions |
+| Resume | Encoding, rolled-back or previously advanced KV, one seed token | `StepOutput` and KV advanced by exactly one logical position |
+
+After verification, core validates the output length, selects the prefix using
+the scalar rules in §3, rolls back to `tokens.len() - 1` generated positions,
+and schedules a step only if the row has room and has yet to reach any stop
+token. After a step, core appends the returned token and makes that decision
+again independently for each row. Finished rows leave the next dispatch.
+Padding is excluded from logical KV positions, argmax output, and token counts.
+If logits are included, they describe only the row's real verification positions
+or its single decode position, with the same vocabulary indexing as scalar calls.
+
+Return exactly one result or error per input row in input order, even when the
+backend reorders rows internally. The dispatcher retains the stream and sequence
+mapping for that invocation. Rows within a call have positional result ordering.
+Completion and publication across streams depend on when each stream finishes.
+
+A row error invalidates that pass's working KV and encoding update. Healthy
+rows continue from their own results. Core preserves the prior checkpoint on a
+draft error and moves a failed commit to `Failed`. If a shared execution failure
+prevents trustworthy row results, fail every affected row. An invalid result
+count invalidates the whole call because routing is ambiguous. Validate a
+malformed verification result with known row identity as a row-local protocol
+error. Drop untrusted caches before any further inference. Scalar fallback
+selects a path before mutation, or from an explicitly untouched input state.
+A backend error after partial mutation is a failed operation.
+
+### 7.3 Backend eligibility and scalar fallback
+
+Group rows only when they use the same backend execution context, model weights,
+device, dtype, and compatible decoder configuration. The backend supplies
+operation-specific compatibility and size limits for prompt and audio shape,
+draft length, position representation, and KV layout. Eligibility must cover the
+projected padded shape and temporary memory for the whole group. The core treats
+layout and shape information as opaque. For uneven rows, the backend must enforce
+row-local causal and padding masks, audio attention bounds, prompt boundaries,
+token positions, suppression rules, and cache extents. Each result must retain
+the conditioning it would have in a scalar call. A backend may require identical
+shapes until its uneven-row kernels satisfy those requirements.
+
+Dispatch the compatible FIFO prefix up to the effective limit, leaving the
+first incompatible or excess row queued. Dispatch that prefix immediately if
+the next row would exceed a limit or is incompatible. A singleton or a head
+row with no eligible batch implementation takes the scalar path when selected.
+Scalar calls use the same priority and lifecycle accounting.
+
+### 7.4 Admission, priority, and collection delay
+
+Core owns job admission and stage dispatch. Preserve FIFO commit admission by
+submission sequence and the existing draft coalescing and concurrency cap.
+For each shared execution lane, select ready commit work ahead of draft work
+and take ready rows in FIFO order within the selected priority. A waiting
+commit blocks new draft admission even if that commit is waiting for its own
+stream's active draft to release the session. Retire collecting drafts at their
+current boundary and release their permits and session ownership so the commit
+can use the freed capacity. Admitted commits can continue as their stages become
+ready. Priority applies at admission and dispatch boundaries, while in-flight
+calls complete and independent streams may finish in any order.
+
+Bound the batch size, active passes and staged work explicitly. In the server,
+`max_streams` bounds live sessions including those retiring, with at most one
+queued commit and one coalesced queued draft per stream before commit eviction.
+Worker capacity and the draft cap bound admitted passes. Each pass contributes
+at most one prepared operation. A standalone dispatcher must likewise have
+finite queue and in-flight limits, returning backpressure when admission
+capacity is exhausted. Requeued continuations reuse their existing capacity.
+
+Commit rows use only work already ready at selection time. Draft rows may
+collect for a configured maximum duration measured from the oldest ready row
+using a monotonic clock. Zero wait is valid. Dispatch at capacity or deadline
+and wake early on commit arrival, cancellation, or shutdown. New rows never
+extend the current deadline. Waiting releases the queue lock and the execution
+lane. A collection contains candidates until the final priority and eligibility
+check succeeds.
+
+Serialize selection for dispatch with scheduler submissions. The dispatch
+decision under scheduler synchronization is the boundary at which a call
+becomes in flight. A commit arriving before that decision prevents a draft call.
+A commit arriving during a draft call wakes collection and requests a yield from
+the affected drafts at the next operation boundary, even if another worker
+already dequeued that commit. Record this request for the in-flight rows so it
+survives the dequeue. A running verification or single-token batch finishes,
+then its drafts yield before another model call. A draft in scalar encoding also
+checks before entering verification. A yielding draft may save a prefix once
+core has validated the verification output and selected a greedy prefix.
+Before that point, leave the prior checkpoint intact. Mark any saved preempted
+prefix as ineligible for promotion. The added blocking work on a shared lane
+is bounded in operations by the call already in flight and its row retirement.
+Actual call duration depends on model, shape, and hardware.
+
+### 7.5 Ownership, cancellation, and teardown
+
+The worker takes exclusive ownership of the session or its pass state under a
+short per-stream guard, then releases the guard before waiting or invoking a
+backend. Keep worker-local KV on its owning lane unless the opted-in execution
+path can move it safely. Any extra thread-safety bounds apply to that path.
+Pending audio remains in the coordinator under the existing credit and buffer
+limits. Drain it at pass boundaries and seal the commit snapshot according to
+the stream contract. Recheck the stream identity, sequence, and terminal state
+before applying results or publishing. Never acquire multiple session guards
+to assemble a batch. Keep model calls, waits for worker exit, output publication,
+and payload/cache destruction outside scheduler and registry locks. Release
+scheduler and registry locks before acquiring a stream or session guard.
+
+A newer queued draft replaces the older queued draft. Commit evicts that
+stream's queued draft and invalidates or preempts its executing draft. A valid
+preempted checkpoint may be retained for commit verification, but it cannot
+emit a stale partial or enable promotion. Disconnect/cancel removes queued work,
+marks owned work for retirement, and suppresses output. Before dispatch, exclude
+cancelled rows. Once a call is in flight, let it finish and discard results for
+closed streams. A cancelled commit produces no further work or output after
+that call. Other rows keep their own state and ordering. Sequence checks prevent
+old completions from retiring or updating newer work.
+
+Keep one RAII job permit per admitted stream job across collection and every
+continuation. Release it exactly once on completion, preemption, cancellation,
+error, or unwind, after the row no longer owns work. Release permits outside
+queue locks so their destructors can update counters and wake waiters. A
+retiring stream keeps its admission slot until its session and pass resources
+are released. For coordinator shutdown, close admission, terminally fail open
+streams, remove queued work, signal waiting collectors and workers, retire
+owned rows after in-flight calls return, then join workers outside all guards.
+Repeated shutdown and drop follow the same teardown rules.
+
+### 7.6 Greedy numerical behavior
+
+Each row uses the scalar backend's greedy argmax and deterministic tie rule
+after its model-specific logit processing. Equal finite maxima must choose the
+same token as scalar on the same backend. Document the backend's tie rule and
+cover it in tests. Deterministic kernels can still differ across batch shapes
+because floating-point reduction order can change. A near tie can flip a token
+and alter every later conditioning input, including the checkpoint chosen for
+promotion. A small logit tolerance or an observed top-two margin alone cannot
+establish scalar token parity.
+
+The scalar path is the reference for callers requiring scalar-equivalent output.
+Use scalar execution for that requirement unless the batched path guarantees
+the same argmax throughout both verification and resume for the enabled
+configuration, including state carried into each operation. If implementing
+numerical fallback after a batched result, replay from scalar-equivalent state.
+Re-running only the last step on KV produced by a different numerical path is
+insufficient. Document the tested device, dtype, and shape range for batch
+eligibility. Treat token divergences from numerical near ties as observable in
+opt-in runs and record the first differing position and the top-two margins
+when diagnostics are available.
+
+### 7.7 Correctness tests and benchmark plan
+
+- Compare disabled batching and maximum batch size one with the current scalar
+  API using identical audio, draft seeds, token limits, and scripted scheduling
+  events. Assert token IDs against offline greedy and compare accepted lengths,
+  step counts, EOS, promotion, and session transitions. Cover empty, zero-match,
+  partial-match, and complete-match drafts, early and alternate EOS, token
+  limits, and preemption followed by commit.
+- With a deterministic batch-capable test backend, pack uneven prompts, audio,
+  draft lengths, and decode positions. Permute rows, mix rows that finish and
+  continue, and interleave ineligible scalar work. Verify ordering and isolation
+  by comparing every stream with its scalar transcript and logical KV trace
+  across rollback and resumed decode.
+- Inject row-local verification, rollback and step errors, malformed results,
+  shared execution errors, and worker unwind. Verify healthy rows continue
+  when their results are trustworthy, draft failures preserve the checkpoint,
+  commit failures reach the correct stream, and all permits retire.
+- Use controlled clocks and dispatch barriers to test capacity, deadline,
+  immediate commit dispatch, FIFO, and draft caps. Submit commits before
+  dispatch and during draft verification and decode, including a commit
+  dequeued before the draft call returns. Exercise coalescing, cancel before
+  and during dispatch, same-stream commit, late results, and shutdown with
+  empty, collecting and in-flight work. Assert no stale events, stuck workers,
+  leaked sessions or permits, or unbounded cancellation metadata.
+- Use deterministic synthetic model weights to compare each enabled kernel
+  against scalar verify/rollback/step for exact ties and near ties, including
+  different batch shapes, row order, and padding. Check the declared tie rule,
+  strict scalar fallback, and first-divergence diagnostics separately from
+  logit-distance checks. Repeat parity checks on representative real audio
+  for supported model/device/dtype configurations.
+
+Benchmark identical warmed-up workloads with batching disabled, maximum size
+one, and enabled size/wait settings. Replay the same audio, arrival schedule,
+checkpoint cadence, and commit mix. Cover single-stream, concurrent steady
+load, and commit bursts over drafts, with both uniform and uneven row shapes.
+Measure completed streams and generated tokens per second, TTFS (audio start
+to first published partial), commit-to-final latency, and queue/collection and
+backend execution time. Report latency percentiles, achieved batch sizes,
+fallback frequency, and peak memory where measurable. Compare final token
+sequences against scalar in each run and report any divergences alongside
+performance. Record hardware, model identifier and revision, dtype, workload
+and scheduler configuration, exact command, and commit SHA with measured
+results.
