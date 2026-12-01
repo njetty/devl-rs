@@ -247,6 +247,8 @@ Limits: one turn per stream and one automatic end of turn; resolution is a frame
 
 `Coordinator::with_hooks(backend, detokenizer, config, hooks)` accepts `CoordinatorHooks { endpointing, observer }`. `Coordinator::new` and `with_endpointing` install no observer, and `CoordinatorHooks::default()` behaves exactly like `Coordinator::new`. Without an observer the coordinator takes no timestamps for observation. `CoordinatorConfig` is unchanged. The wire contract does not change, and the `devl-server` binary installs no observer.
 
+`examples/observer_log.rs` (feature `mock`, the default) installs an observer that forwards each event into a bounded `std::sync::mpsc::sync_channel` with `try_send` and counts events it had to drop, serves both adapters on one coordinator with the mock backend, drives concurrent streams through them with the reference client, and prints the events as JSON lines (durations in microseconds). It accepts `--max-batch-size` and `--batch-wait-ms` to show the batched path. Usage is in the repository README.
+
 ```rust
 pub trait CoordinatorObserver: Send + Sync {
     fn on_event(&self, event: &ObserverEvent);
@@ -371,7 +373,7 @@ Any HTTP/1.1 client that can send a chunked request body and read a chunked resp
 
 ## Local server
 
-`cargo run -p devl-server` starts one `Coordinator` and serves the HTTP and WebSocket adapters on it. It selects a backend (`mock`, or `whisper` and `qwen3-asr` with `--features candle`), optionally installs `SilenceEndpointPolicy`, prints the bound addresses on stdout, and stops when stdin closes. The `stream_client` example is a blocking reference client for both transports that respects audio credit. Usage, model setup, and supported limits are in the repository README.
+`cargo run -p devl-server` starts one `Coordinator` and serves the HTTP and WebSocket adapters on it. It selects a backend (`mock`, or `whisper` and `qwen3-asr` with `--features candle`), optionally installs `SilenceEndpointPolicy`, prints the bound addresses on stdout, and stops when stdin closes. The `stream_client` example is a blocking reference client for both transports that respects audio credit. The `observer_log` example runs the same adapters in process with an observer installed (see [Observation](#observation)). Usage, model setup, and supported limits are in the repository README.
 
 Server-side limits applied per backend: Whisper streams are capped at 30 s of audio and Qwen3-ASR streams at the backend's 120 s default, replacing the 5 min default `max_stream_samples`. The binary has no TLS, authentication, or rate limiting.
 

@@ -55,6 +55,10 @@ path = "src/bin/devl-server/main.rs"
 name = "stream_client"
 
 [[example]]
+name = "observer_log"
+required-features = ["mock"]
+
+[[example]]
 name = "batch_load"
 required-features = ["candle"]
 
