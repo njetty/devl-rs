@@ -52,8 +52,8 @@
 //! recurrent `64 x 64 x 128` plus BF16 convolution `4 x 6144` per block, about 47 MiB) twice
 //! (checkpoint and current; unchanged blocks share storage), attention keys and values of
 //! 6 blocks (6 KiB per position in BF16), and 23 replay rows of 6208 BF16 values per generated
-//! position (about 279 KiB). The replay rows of a multi-token verification are views into that
-//! forward's input projection (`k - 1` rows of 10304 values per block), which they keep alive.
+//! position (about 279 KiB). Replay rows share compact storage for each verification pass.
+//! Keeping any of those rows retains that pass's replay buffer.
 //! An encoding holds `P x 2688` model-dtype prompt embeddings (about 1.2 MiB at `P = 223`).
 //!
 //! # Numerical limits
@@ -196,6 +196,7 @@ type History = ReplayHistory<Vec<MambaState>, StepInputs>;
 
 #[derive(Debug, Clone)]
 struct Verified {
+    backend_id: u64,
     encoding_identity: Arc<()>,
     prompt_len: usize,
     /// Full decoder state after `P + history.len()` positions. Its Mamba-2 states equal
@@ -446,6 +447,7 @@ impl DevlBackend for NemotronTranscribeBackend {
         debug_assert_eq!(argmax_tokens.len(), draft.len().max(1));
         *kv = NemotronDecodeState {
             verified: Some(Verified {
+                backend_id: self.id,
                 encoding_identity: Arc::clone(&encoding.identity),
                 prompt_len,
                 decoder: state,
@@ -463,6 +465,11 @@ impl DevlBackend for NemotronTranscribeBackend {
             .verified
             .as_ref()
             .ok_or_else(|| NemotronError::InvalidState("rollback before verify_draft".into()))?;
+        if v.backend_id != self.id {
+            return Err(NemotronError::InvalidState(
+                "decoder state was verified by a different backend instance".into(),
+            ));
+        }
         if accepted_len > v.history.len() {
             return Err(NemotronError::InvalidState(format!(
                 "cannot roll back to {accepted_len} generated positions, {} are held",

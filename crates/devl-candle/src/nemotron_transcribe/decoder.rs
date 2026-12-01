@@ -639,9 +639,14 @@ impl NemotronDecoder {
                         (projected, out, new)
                     };
                     let c = &self.cfg;
+                    // Keep only the replay columns, without retaining the gate
+                    // projection or the padded storage of single-token tiles.
+                    let recorded = projected
+                        .narrow(1, c.mamba_inner(), c.conv_dim() + c.mamba_num_heads)?
+                        .force_contiguous()?;
                     per_layer_inputs.push((
-                        projected.narrow(1, c.mamba_inner(), c.conv_dim())?,
-                        projected.narrow(1, c.mamba_inner() + c.conv_dim(), c.mamba_num_heads)?,
+                        recorded.narrow(1, 0, c.conv_dim())?,
+                        recorded.narrow(1, c.conv_dim(), c.mamba_num_heads)?,
                     ));
                     (out, LayerState::Mamba(new))
                 }

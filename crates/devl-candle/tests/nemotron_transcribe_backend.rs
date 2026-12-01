@@ -712,6 +712,11 @@ fn errors_leave_the_decoder_state_unchanged() {
     let before = kv_fingerprint(&kv);
     let unchanged = |kv: &NemotronDecodeState| assert_eq!(kv_fingerprint(kv), before);
 
+    assert!(matches!(
+        other.rollback_kv(&mut kv, 1),
+        Err(NemotronError::InvalidState(_))
+    ));
+    unchanged(&kv);
     assert!(b.rollback_kv(&mut kv, 4).is_err());
     unchanged(&kv);
     assert!(matches!(
