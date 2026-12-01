@@ -202,7 +202,7 @@ impl Rope {
 }
 
 /// One append to an immutable, nonempty prefix prepared by the backend.
-pub(crate) struct VerifyInput<'a> {
+pub(crate) struct AppendInput<'a> {
     pub(crate) prefix: &'a Qwen3AsrKvCache,
     pub(crate) embeds: Tensor,
     pub(crate) logit_rows: usize,
@@ -446,9 +446,9 @@ impl Qwen3AsrDecoder {
     }
 
     /// Append a batch of prepared rows with nonempty cached prefixes.
-    pub(crate) fn prefill_batch(
+    pub(crate) fn append_batch(
         &self,
-        rows: &[VerifyInput<'_>],
+        rows: &[AppendInput<'_>],
     ) -> Result<Vec<(Tensor, Qwen3AsrKvCache)>, Qwen3AsrError> {
         let batch = rows.len();
         let prefix = rows.iter().map(|row| row.prefix.len()).max().unwrap();

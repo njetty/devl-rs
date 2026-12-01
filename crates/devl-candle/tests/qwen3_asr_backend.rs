@@ -19,7 +19,7 @@ use devl_candle::qwen3_asr::{
     Qwen3AsrBackendConfig, Qwen3AsrDecodeState, Qwen3AsrDecoder, Qwen3AsrError, Qwen3AsrTextConfig,
     argmax_rows,
 };
-use devl_core::{DevlBackend, DevlSession, SessionConfig, TokenId, VerifyRow};
+use devl_core::{DecodeRow, DevlBackend, DevlSession, SessionConfig, TokenId, VerifyRow};
 
 const PAD: u32 = 7;
 const PREFIX: [u32; 3] = [1, 2, 3];
@@ -995,7 +995,7 @@ fn rejected_draft_rolls_back_and_resumes_to_offline_greedy_on_reused_windows() {
 }
 
 #[test]
-fn batched_verification_matches_scalar_with_uneven_rows_and_exact_ties() {
+fn batched_verification_and_resume_match_scalar_with_uneven_rows_and_exact_ties() {
     let text = text_config();
     let mut tied = weights(&text, 11, true);
     let head = tied.get_mut("thinker.lm_head.weight").unwrap();
@@ -1035,7 +1035,8 @@ fn batched_verification_matches_scalar_with_uneven_rows_and_exact_ties() {
                 .collect();
             assert_eq!(b.verify_batch_prefix(&rows), rows.len());
             let results = b.verify_batch(&mut rows).unwrap();
-            for ((&i, mut cache), result) in order.iter().zip(caches).zip(results) {
+            let mut scalar = Vec::new();
+            for ((&i, cache), result) in order.iter().zip(&mut caches).zip(results) {
                 let (expected, expected_logits, mut scalar_cache) =
                     verify_logits(&b, &encodings[i], drafts[i]);
                 let result = result.unwrap();
@@ -1063,22 +1064,42 @@ fn batched_verification_matches_scalar_with_uneven_rows_and_exact_ties() {
                             .all(|row| row.iter().all(|&v| v == row[0]))
                     );
                 }
-                assert!(
-                    b.decode_step(&encodings[(i + 1) % 3], &mut cache, 3)
-                        .is_err()
-                );
+                assert!(b.decode_step(&encodings[(i + 1) % 3], cache, 3).is_err());
                 let keep = drafts[i].len().saturating_sub(2);
-                b.rollback_kv(&mut cache, keep).unwrap();
+                b.rollback_kv(cache, keep).unwrap();
                 b.rollback_kv(&mut scalar_cache, keep).unwrap();
                 assert_eq!(cache.len(), cache.prompt_len() + keep);
-                for seed in [3, 7, 12] {
-                    let a = b.decode_step(&encodings[i], &mut cache, seed).unwrap();
-                    let r = b
-                        .decode_step(&encodings[i], &mut scalar_cache, seed)
+                scalar.push(scalar_cache);
+            }
+            for seed in [3, 7, 12] {
+                let mut rows: Vec<_> = order
+                    .iter()
+                    .zip(&mut caches)
+                    .map(|(&i, kv)| DecodeRow {
+                        encoding: &encodings[i],
+                        kv,
+                        input_token: seed + i as u32,
+                    })
+                    .collect();
+                assert_eq!(b.decode_batch_prefix(&rows), rows.len());
+                let actual = b.decode_batch(&mut rows).unwrap();
+                for ((row, scalar_cache), actual) in rows.iter().zip(&mut scalar).zip(actual) {
+                    let expected = b
+                        .decode_step(row.encoding, scalar_cache, row.input_token)
                         .unwrap();
-                    assert_eq!(cache.len(), scalar_cache.len());
-                    assert_eq!(a.token, r.token);
-                    assert!(max_diff(&[a.logits.unwrap()], &[r.logits.unwrap()]) < 1e-4);
+                    let actual = actual.unwrap();
+                    assert_eq!(row.kv.len(), scalar_cache.len());
+                    assert_eq!(actual.token, expected.token);
+                    if exact_ties {
+                        assert_eq!(actual.token, 0);
+                    }
+                    if order.len() == 1 {
+                        assert_eq!(actual.logits, expected.logits);
+                    } else {
+                        assert!(
+                            max_diff(&[actual.logits.unwrap()], &[expected.logits.unwrap()]) < 1e-4
+                        );
+                    }
                 }
             }
         }
@@ -1140,10 +1161,32 @@ fn projected_batch_workspace_can_split_individually_eligible_rows() {
 }
 
 #[test]
-fn batched_session_commit_matches_scalar_with_mixed_draft_lengths() {
-    let b = backend();
-    let clips = [noise(5_000, 0.4, 22), noise(20_000, 0.4, 23)];
-    let seeded = [vec![], vec![4, 8, 5, 2, 7]];
+fn batched_session_commit_matches_offline_with_mixed_positions_and_eos() {
+    let probe = backend();
+    let clips = [noise(22_000, 0.4, 12), noise(5_000, 0.4, 22)];
+    let config = session_config(false);
+    let greedy_tokens = clips
+        .each_ref()
+        .map(|pcm| greedy(&probe, pcm, config.max_tokens));
+    // Pick a stop ID that first occurs during resume on row zero and occurs later
+    // (or never) on row one. At least one row then continues after its peer stops.
+    let eos_at = (2..config.max_tokens - 1)
+        .find(|&i| {
+            let token = greedy_tokens[0][i];
+            !greedy_tokens[0][..i].contains(&token) && !greedy_tokens[1][..=i].contains(&token)
+        })
+        .expect("fixture must produce mixed stop positions");
+    let eos = greedy_tokens[0][eos_at];
+    let b = build(
+        Qwen3AsrBackendConfig {
+            eos_token: eos,
+            stop_tokens: vec![eos],
+            ..backend_config()
+        },
+        text_config(),
+    );
+    let g = &greedy_tokens[0];
+    let seeded = [vec![g[0], (g[1] + 1) % 64, 5, 2, 7], vec![]];
     let sessions = || {
         std::array::from_fn::<_, 2, _>(|i| {
             let mut s = DevlSession::new(&b, session_config(false)).unwrap();
@@ -1153,6 +1196,12 @@ fn batched_session_commit_matches_scalar_with_mixed_draft_lengths() {
         })
     };
     let expected = sessions().map(|mut s| s.commit().unwrap().clone());
+    assert_eq!(expected[0].accepted_prefix_len, 1);
+    assert_eq!(expected[0].decode_steps, eos_at - 1);
+    assert!(expected[1].decode_steps > expected[0].decode_steps);
+    for (result, pcm) in expected.iter().zip(&clips) {
+        assert_eq!(result.tokens, offline(&b, pcm, config.max_tokens));
+    }
     for limit in [0, 1, 2] {
         let mut rows = sessions();
         let mut refs: Vec<_> = rows.iter_mut().collect();
@@ -1161,4 +1210,56 @@ fn batched_session_commit_matches_scalar_with_mixed_draft_lengths() {
             assert_eq!(&a.unwrap(), r, "batch limit {limit}");
         }
     }
+}
+
+#[test]
+fn decode_batch_falls_back_for_incompatible_rows_without_mutating_them() {
+    let probe = backend();
+    let pcm = noise(5_000, 0.4, 25);
+    let prompt_len = verify_logits(&probe, &probe.encode_audio(&pcm, None).unwrap(), &[])
+        .2
+        .len();
+    let b = build(
+        backend_config(),
+        Qwen3AsrTextConfig {
+            max_position_embeddings: prompt_len + 1,
+            ..text_config()
+        },
+    );
+    let enc = b.encode_audio(&pcm, None).unwrap();
+    let other = b.encode_audio(&pcm, None).unwrap();
+    let (_, _, ready) = verify_logits(&b, &enc, &[]);
+    let mut caches = [
+        ready.clone(),
+        ready.clone(),
+        ready.clone(),
+        ready.clone(),
+        ready,
+    ];
+    b.decode_step(&enc, &mut caches[3], 3).unwrap();
+    let mut rows = caches.each_mut().map(|kv| DecodeRow {
+        encoding: &enc,
+        kv,
+        input_token: 3,
+    });
+    rows[1].encoding = &other;
+    rows[2].input_token = 64;
+    assert_eq!(b.decode_batch_prefix(&rows), 1);
+    assert_eq!(b.decode_batch_prefix(&rows[1..]), 0);
+    assert_eq!(b.decode_batch_prefix(&rows[2..]), 0);
+    assert_eq!(b.decode_batch_prefix(&rows[3..]), 0);
+    assert_eq!(b.decode_batch_prefix(&rows[4..]), 1);
+    let results = b.decode_batch(&mut rows).unwrap();
+    assert!(results[1..4].iter().all(Result::is_err));
+    assert_eq!(results[0].as_ref().unwrap(), results[4].as_ref().unwrap());
+    assert_eq!(
+        caches.map(|kv| kv.len()),
+        [
+            prompt_len + 1,
+            prompt_len,
+            prompt_len,
+            prompt_len + 1,
+            prompt_len + 1,
+        ]
+    );
 }
