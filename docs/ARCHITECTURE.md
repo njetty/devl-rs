@@ -1267,3 +1267,244 @@ sequences against scalar in each run and report any divergences alongside
 performance. Record hardware, model identifier and revision, dtype, workload
 and scheduler configuration, exact command, and commit SHA with measured
 results.
+
+---
+
+## 8. State-Space ASR Candidate: Nemotron 3.5 Transcribe (v0.3.0)
+
+This section records the selection work for the additional state-space ASR backend planned for v0.3.0. It is a specification and feasibility record. No backend code exists for this model.
+
+**Status: candidate selected, not pinned as supported.** The checkpoint below is the only candidate found that matches the scope (offline ASR, autoregressive decoder with recurrent state, public weights). Its metadata, weight layout, frontend, and prompt were checked against primary sources, and the upstream frontend and prompt were run locally on a real-audio fixture. The model itself was not loaded and no reference transcript was produced on the development machine (8.9). A scope decision is required before backend work starts (8.10).
+
+Conventions follow Section 6, with one addition:
+
+- **Upstream**: what the checkpoint files and the pinned upstream code specify, with a source reference.
+- **Observed**: produced locally by the procedure in 8.11, on the hardware stated there.
+- **Design**: planned Rust behavior. Requirements for later issues, not existing code.
+- **Projection**: arithmetic from file sizes, configuration values, or measured rates. Not a measurement of the model.
+
+All prose is original. Nothing is copied from the DEVL paper, the ReplaySSM paper, or the model card.
+
+### 8.1 Candidates Considered
+
+| Model | Decoder state | Outcome |
+| --- | --- | --- |
+| `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` | Hybrid: Mamba-2, mixture-of-experts, and a few attention layers | Selected candidate. The DEVL paper applies DEVL to this checkpoint (revision `c176676`) with replay rollback (arXiv:2611.20064, Section 2 and Table 1). |
+| Same model, `-FP8`, `-NVFP4`, third-party GGUF conversions | Same | Excluded as parity references. Quantized weights are a different computation from the BF16 reference. |
+| `nvidia/nemotron-3.5-asr-streaming-0.6b` | FastConformer encoder with an RNN-T decoder (model card tags) | Excluded. Not an autoregressive language-model decoder and no state-space layer. The DEVL paper uses it only as a streaming baseline. |
+| `ibm-granite/granite-4.0-1b-speech`, `granite-speech-4.1-2b`, `granite-speech-5.0-2b` | `text_config.model_type` is `granite` (dense transformer) in each `config.json` | Excluded. Transformer KV only. Already covered by the KV rollback path. |
+| `LiquidAI/LFM2-Audio-1.5B` | LFM2 backbone (short convolutions and attention) | Excluded. Audio-to-audio model under the `lfm1.0` license. Not a state-space decoder. |
+
+### 8.2 Candidate Artifacts (Upstream)
+
+| Item | Value |
+| --- | --- |
+| Checkpoint | `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`, revision `c17667641642c4265ff2b7037dd101b7d4567634` (last modified 2026-10-29). This is the revision cited by the DEVL paper (`c176676`). Not gated. |
+| License | OpenMDW-1.1 (`LICENSE`). Permissive. Redistribution must keep the license text and notices. `licenses/` adds Apache-2.0 texts for code taken from Qwen3-ASR and vLLM. Model outputs carry no restriction. |
+| Weights | One file, `model.safetensors`, 67496013734 bytes, LFS sha256 `03142dde5176c1d4df21ee829642745a1d670ea4d79e1a4684c64d53195acff2`, 1395 tensors (1261 BF16, 132 F32, 1 I64, 1 U8). |
+| Reference runtime | Hugging Face `transformers` 5.24.1 (module `nemotron3_5_transcribe`, with `nemotron_h`, `nemotron3_diarization`, and the `nemotron_asr_streaming` feature extractor). The model card also lists vLLM 0.32.0 with NeMo Speech and SGLang-Omni 0.2.0. Those servers batch requests and are not greedy references. |
+| Hardware listed by the model card | One H100 80 GB for the quick start. The compatibility table lists DGX Spark (GB10) for BF16, FP8, and NVFP4 with vLLM and Transformers. |
+
+Sources at the revision above: `config.json`, `llm_backbone/config.json`, `processor_config.json`, `generation_config.json`, `tokenizer_config.json`, `chat_template.jinja`, `README.md`, and the safetensors header (read by HTTP range request, 8.11). Upstream code: `src/transformers/models/{nemotron3_5_transcribe,nemotron_h,nemotron3_diarization,nemotron_asr_streaming}/` at tag `v5.24.1` of `huggingface/transformers`.
+
+### 8.3 Weight Layout (Upstream, Observed from the header)
+
+| Prefix | Tensors | Size (GiB) | Needed for greedy transcription |
+| --- | --- | --- | --- |
+| `llm.model.layers` | 474 | 57.506 | yes |
+| `llm.model.embed_tokens`, `llm.lm_head`, `llm.model.norm` | 3 (+1 empty) | 1.312 | yes (`lm_head` is untied, `tie_word_embeddings` is false) |
+| `perception.encoder.asr_encoder`, `asr_norm` | 487 | 1.175 | yes |
+| `perception.encoder.diarization_model`, `diar_norm` | 361 | 0.185 | yes (speaker activity is added to the audio embeddings, 8.5) |
+| `perception.proj` | 2 | 0.006 | yes |
+| `perception.preprocessor.featurizer` | 2 | < 0.001 | optional (mel filter bank and window, stored as BF16) |
+| `llm.mtp.layers` | 24 | 2.487 | no (multi-token prediction heads) |
+| `ctc_timestamp.*` | 41 | 0.188 | no (word-timestamp head) |
+
+Checkpoint names follow NeMo, not the Transformers module names (for example `perception.proj` and `perception.encoder.diar_norm` versus `multi_modal_projector` and `speaker_norm`). A Rust loader must map the checkpoint names directly. Several zero-length `_extra_state` tensors must be skipped.
+
+Language model (`llm_backbone/config.json`, `modeling_nemotron_h.py`):
+
+- 52 blocks: 23 Mamba-2, 23 mixture-of-experts, 6 attention. Each block is a pre-norm residual block with one mixer. Hidden size 2688, vocabulary 131072, RMSNorm epsilon 1e-5.
+- Mamba-2 mixer: 64 heads of size 64 (inner width 4096), 8 groups, state size 128, causal depthwise convolution with kernel 4 over the 6144 channels of `x`, `B`, and `C`. `in_proj` produces 10304 outputs (gate 4096, `xBC` 6144, `dt` 64). `A_log`, `D`, and `dt_bias` are stored as F32. Group-wise gated RMSNorm (group size 512), then `out_proj`. Prefill uses a chunked scan with chunk size 128. Single-token decode uses the recurrent update. The recurrent state is kept in F32 (`mamba_ssm_cache_dtype`).
+- Mixture of experts: 128 routed experts, 6 per token, one shared expert. Router scores are sigmoids of F32 logits. Experts are chosen on the scores plus a stored correction bias, weighted by the uncorrected scores, renormalized, and scaled by 2.5. Expert width 1856, shared width 3712, squared-ReLU activation. Routed expert weights are stored stacked per layer (`gate_and_up_projs`, `down_projs`).
+- Attention: 32 query heads, 2 key/value heads, head size 128, no bias. No positional encoding is applied: the upstream attention layer does not call its rotary helper at v5.24.1. Order enters only through the causal mask.
+
+Audio model (`config.json`, `modeling_nemotron3_5_transcribe.py`):
+
+- ASR encoder: stacks 8 log-mel frames (1024 values) and projects to 1280, then 32 bidirectional transformer layers (10 heads of 128, LayerNorm on queries and keys, rotary embedding on half of each head with base 10000, feed-forward width 5120), with input and output LayerNorm.
+- Diarization model: a 31-layer, 512-wide transformer encoder over the same 8-frame stacking, with a head producing logits for 8 speakers.
+- Upstream holds the audio model and the 1280-to-2688 projector in F32 (`_keep_in_fp32_modules_strict`). The language model runs in BF16.
+
+### 8.4 Audio Input and Frontend (Upstream, Observed)
+
+Sources: `feature_extraction_nemotron_asr_streaming.py`, `processor_config.json`, `processing_nemotron3_5_transcribe.py`.
+
+- Input: 16 kHz mono `f32`, which matches the `DevlBackend` input contract.
+- Pre-emphasis with coefficient 0.97 (the first sample passes unchanged).
+- STFT: `n_fft` 512, window length 400, hop 160, symmetric Hann window rounded to BF16, centered with zero padding of 256 samples at each end. Power spectrum, then a 128-bin mel filter bank rounded to BF16, then natural log with an additive guard of `2^-24`. The arithmetic is F32. No dither: the Transformers extractor has none. The NeMo training config lists dither `1e-5`, which a reference run must not apply.
+- Frame count `F = floor(S / 160)`. Features are padded with zeros to a multiple of 8 frames and carry a validity mask.
+- Inside the model, ASR encoder input is normalized per mel bin over all valid frames of the clip (mean, unbiased standard deviation plus `1e-5`). The diarization model receives the unnormalized log-mel features.
+- **Observed** (8.11): log-mel features of a 5 s crop equal those of the full clip except the last frame of the crop (frame 499). After per-bin normalization, all 500 frames differ (maximum absolute difference 0.379). Any audio appended to a stream changes the encoder input of every earlier frame.
+
+Consequence: no encoder output or audio embedding can be reused across encodings. `encode_audio` recomputes the whole clip and ignores `prior_encoding`, as Whisper does. This agrees with the paper's classification of this model (whole-clip encoder, full re-encode at commit).
+
+### 8.5 Encoder Chunking and Speaker Activity (Upstream)
+
+- One audio token per 8 spectrogram frames (80 ms): `N = ceil(F / 8)`.
+- The ASR encoder attends over chunks of 500 encoder frames (40 s), each run with up to 50 extra frames (4 s) of context on each side, keeping only the chunk's own outputs. A clip of at most 40 s is a single bidirectional pass.
+- The diarization model uses the same chunking. Past 40 s it carries a speaker cache that selects frames with top-k scoring.
+- Speaker activity: sigmoid of the diarization logits, averaged over each 8-frame group, then compared with a hard threshold of 0.5. The binary activity vector is LayerNorm-ed and multiplied by a fixed sinusoidal table (8 x 1280). The result is added to the LayerNorm-ed ASR encoder output, which the projector maps to 2688.
+- The hard threshold is a discontinuity. A speaker probability within rounding distance of 0.5 can change the audio embeddings across devices or dtypes. A parity report must print the smallest distance to the threshold, in the same way the Qwen3-ASR report prints the smallest top-2 logit margin.
+- Design: the first backend supports clips of at most 40 s (one chunk) and rejects longer audio with an error. Multi-chunk encoding and the speaker cache are a later extension.
+
+### 8.6 Prompt, Stop Token, and Greedy Reference (Upstream, Observed)
+
+- `apply_transcription_request` with the default transcription prompt and thinking disabled produces, on the fixture: 43 prefix tokens (`<|im_start|>system\n<|im_end|>\n<|im_start|>user\n` and the instruction text followed by a space), `N` audio placeholders (id 131072, replaced by the audio embeddings), and 8 suffix tokens (`<|im_end|>\n<|im_start|>assistant\n<think></think>`). Prompt length is `51 + N`.
+- The single stop id is 11 (`<|im_end|>`, `generation_config.json`). The default `is_eos_token` suffices.
+- Greedy reference: `generate` with `do_sample=False`, one beam, no logits processors, the default prompt, no system or context text, BF16 language model as upstream loads it. Compare raw ids including the stop id. The model card's repetition clean-up acts on decoded text and is not part of token parity.
+- Out of scope: custom prompts, context biasing, speaker-tag and timestamp output, translation, and thinking mode.
+
+### 8.7 Decoder State and Replay Rollback (Design)
+
+Per-stream decoder state for one pass (Projection from 8.3):
+
+| Component | Size | Rollback |
+| --- | --- | --- |
+| Attention KV, 6 layers | 6 KiB per token (BF16) | truncate to `P + m`, as for existing KV caches |
+| Mamba-2 recurrent state, 23 layers | 2 MiB per layer in F32 (64 x 64 x 128), 46 MiB in total | not truncatable |
+| Mamba-2 convolution state, 23 layers | last 3 `xBC` inputs (6144 channels) per layer | derived from the cached inputs below |
+
+A state snapshot per generated token would cost about 46 MiB per token. The paper instead restores the Mamba-2 state by replaying accepted inputs, following ReplaySSM (arXiv:2610.13778, which caches recent per-token SSM inputs and folds them into a checkpointed state). The design below keeps that approach and needs no trait change:
+
+1. `verify_draft` prefills the prompt, stores a snapshot of every Mamba-2 recurrent and convolution state at the prompt boundary `P`, then processes `draft[..k - 1]` in the same pass. For each generated position and Mamba-2 layer it keeps the pre-convolution `xBC` row and the `dt` row (6208 values; 279 KiB per token over 23 layers in BF16, 558 KiB in F32).
+2. `rollback_kv(kv, m)` truncates the attention KV to `P + m`, restores the snapshot, and replays positions `0..m` from the cached rows through the convolution and the recurrent update. It then drops cached rows from `m` on.
+3. `decode_step` runs one token through all 52 blocks with the recurrent update and appends that token's rows.
+4. `KvCache` owns the snapshot, the cached rows, and the attention KV. This is the "ReplaySSM state history" already named in the `KvCache` documentation (Section 2).
+
+Exactness. In exact arithmetic, a restored state equals the offline state after the same accepted tokens, so the argument of Section 3 carries over. In floating point it does not hold bit for bit:
+
+- The offline reference processes the prompt with the chunked scan and each generated token with the single-token recurrence. Verification processes draft tokens with the chunked scan. The two orders round differently.
+- The cached rows come from the verification pass, whose lower layers used the chunked scan, so replayed state is not the state the reference reaches by stepping.
+- MoE top-6 selection, the attention softmax, and the speaker threshold (8.5) can flip on near-equal values.
+
+This is the same class of difference as the prefill-versus-decode caveat in Section 3, item 4, with more sources. A replay that re-runs accepted tokens through full `decode_step` calls would match the reference order exactly, but costs one decoder step per accepted token and removes the benefit of verification. It is useful only as a diagnostic mode. Parity reports must print the first differing index together with the reference top-2 margin, as in 6.16. The paper reports 95.0% and 95.1% byte-identical finals for this model on its two test sets, measured under the paper's own setup (Table 2). That figure was not reproduced here.
+
+The text prefix before the first audio token (43 tokens) does not depend on audio. Its decoder state could be computed once per backend and reused as the starting point of every prefill. This is optional and must be checked against the whole-prompt prefill.
+
+### 8.8 Mapping to `DevlBackend` (Design)
+
+| Method | Behavior |
+| --- | --- |
+| `encode_audio` | Ignores `prior_encoding`. Frontend (8.4), per-bin normalization, ASR encoder, diarization model, speaker embedding, projector. Returns the `N x 2688` audio embeddings and `N`. |
+| `new_kv_cache` | Empty attention KV, no snapshot, no cached rows. |
+| `verify_draft` | Builds the prompt (8.6) around the audio embeddings, prefills it, records the snapshot at `P`, feeds `draft[..k - 1]`, returns `k.max(1)` argmax ids. |
+| `rollback_kv` | Replay as in 8.7. |
+| `decode_step` | One recurrent step through all blocks. |
+| `eos_token` / `is_eos_token` | 11, default predicate. |
+| `sample_rate_hz` | 16000. |
+
+The batched hooks of Section 7 are not implemented at first, so the backend runs on the scalar path. The draft repair rounds (Section 3, step 6) work unchanged because every rollback goes through `rollback_kv`.
+
+### 8.9 Feasibility Evidence and Blockers
+
+Evidence obtained (Observed):
+
+- Checkpoint metadata, license, file size, and LFS hash from the Hub API at the pinned revision.
+- The complete safetensors header (563016 bytes) read by HTTP range request, giving the tensor names, dtypes, shapes, and sizes in 8.3.
+- The upstream processor at the pinned revision, run under `transformers` 5.24.1 on CPU against the fixture: frame count, audio token count, prompt ids, deterministic features over two runs, and the crop test in 8.4 (8.11).
+
+Not obtained:
+
+- The weights were not downloaded. A measured range download from the Hub ran at 2.53 MB/s. At that rate the 67.5 GB file takes about 7.4 hours (Projection).
+- The model was not loaded and no reference transcript or logit margin exists. The development machine (8.11) has 121 GiB of memory shared by CPU and GPU, of which about 15 to 17 GiB were available because of other workloads. Greedy transcription needs about 60 GiB of BF16 weights plus about 1.4 GiB more for the audio model in F32 (Projection from 8.3).
+- No Rust code was written.
+
+Constraints that differ from the Qwen3-ASR contract:
+
+- An F32 copy of all weights is about 125.5 GiB (33.7 billion parameters, Projection). It does not fit on the development machine, so the Section 6 method (F32 on CPU on both sides) is not available. Excluding the MTP and timestamp heads lowers this to about 120 GiB, which still leaves no room for other work.
+- Candle 0.11.1 has no BF16 matmul on CPU (6.13). Rust parity therefore requires BF16 on CUDA or Metal, compared with a BF16 GPU reference. BF16 makes near-ties more likely, so a parity failure must be reported with its margin rather than treated as a correctness proof or disproof.
+- **Observed**: `candle-core` 0.11.1 with feature `cuda` builds against CUDA 13.0 on the development machine (compute capability 12.1) and runs a BF16 matmul and an elementwise op on the GPU (8.11). This shows only that the toolchain path works. No model code was run.
+- Implementation size (Projection, from 8.3): a NeMo-style ASR encoder, the diarization encoder and head, the Nemotron-H language model (Mamba-2 mixer with chunked scan and recurrent update, MoE with the routing in 8.3, attention without positions), the replay cache, and a name-mapping loader. `candle-transformers` 0.11.1 contains a standalone `mamba2` model with both the chunked scan and the single-step update, but no Nemotron-H, no NeMo encoder, and no Sortformer model.
+
+### 8.10 Scope Decision Required
+
+The acceptance criterion for this selection (a concrete supported checkpoint with evidence that loading and reference inference are feasible) is not met. The blocker is local resources, not compatibility: nothing found so far conflicts with the `DevlBackend` contract or the replay design in 8.7. Options for the maintainer:
+
+- **A. Keep this checkpoint as the v0.3.0 target.** Before any backend issue starts, provide a machine with at least about 80 GiB of free accelerator-visible memory (the GB10 qualifies if other workloads are stopped), download the pinned weights, and record the upstream BF16 greedy ids and margins on the fixture with the procedure in 8.11. Parity is BF16 on GPU only. The backend should be split into several issues (audio model, language model, replay cache, integration and parity).
+- **B. Keep the replay rollback, defer the real checkpoint.** Implement the 8.7 replay cache and protocol tests in `devl-candle` against a small Nemotron-H-shaped model with deterministic synthetic weights, as v0.1.0 did for Whisper. Move real-checkpoint support and real-audio parity to a later milestone. This changes v0.3.0 scope and needs a roadmap decision.
+- **C. Drop the additional state-space backend from v0.3.0.** Also a roadmap change.
+
+Recommendation: A, conditional on the reference run in 8.11 succeeding. Fall back to B if that run cannot be scheduled. This document does not change `docs/ROADMAP.md`.
+
+### 8.11 Fixture and Local Procedure (Observed)
+
+Fixture: the LibriSpeech sample served at `https://cdn-media.huggingface.co/speech_samples/sample1.flac` and used as a widget example in NVIDIA model cards. It is 16 kHz mono 16-bit FLAC, so no resampling is needed and the decoded samples do not depend on the decoder version. LibriSpeech is distributed under CC BY 4.0. The utterance identifier was not verified. The fixture is not committed.
+
+| Property | Value |
+| --- | --- |
+| File sha256 | `cb5c48a2d1d6f7dedd0330f088a4cbe76de1a86e6a6109c06d255bb1ca2f7542` |
+| Decoded PCM16 sha256 | `54b27daf4b344789d4eedf99be00f2b861b5f235a110df38a53171c31052850a` |
+| Samples | 219040 (13.69 s) |
+| Valid frames `F` | 1369 (features padded to 1376) |
+| Audio tokens `N` | 172 |
+| Prompt length | 223 (43 + 172 + 8) |
+
+Observed prompt ids around the audio placeholders:
+
+- Prefix: `10, 25708, 1010, 11, 1010, 10, 3263, 1010, 32535, 15661, 1046, 26242, 1058, 1435, 29930, 1046, 1488, 3592, 1058, 10564, 94503, 1044, 3907, 12369, 1428, 1321, 124440, 1046, 6392, 33361, 1058, 34315, 65656, 1321, 8961, 3229, 1046, 27039, 1058, 21482, 2342, 1046, 1032`
+- Suffix: `11, 1010, 10, 1503, 19464, 1010, 12, 13`
+
+Observed probe output: features identical over two runs, log-mel frames differing between the 5 s crop and the full clip `[499]`, normalized frames differing 500 of 500 with maximum 0.37918.
+
+Hardware: NVIDIA GB10 (DGX Spark class), aarch64, 20 cores, 121 GiB shared memory, driver 580.178.04, CUDA 13.0, compute capability 12.1. Python 3.12.3, `torch` 2.9.1 (CPU wheel), `transformers` 5.24.1, `soundfile`. Repository base `7d44066`.
+
+```bash
+python -m venv venv && . venv/bin/activate
+pip install --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple \
+  torch==2.9.1 transformers==5.24.1 soundfile numpy
+curl -fsSL https://cdn-media.huggingface.co/speech_samples/sample1.flac -o ls1.flac
+sha256sum ls1.flac
+python probe_frontend.py ls1.flac   # downloads processor files only, no weights
+```
+
+`probe_frontend.py`:
+
+```python
+import hashlib, sys
+import numpy as np, soundfile as sf, torch
+from transformers import AutoProcessor
+from transformers.models.nemotron3_5_transcribe.modeling_nemotron3_5_transcribe import normalize_per_feature
+
+REV = "c17667641642c4265ff2b7037dd101b7d4567634"
+proc = AutoProcessor.from_pretrained("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", revision=REV)
+pcm, sr = sf.read(sys.argv[1], dtype="int16")
+assert sr == 16000 and pcm.ndim == 1
+x = pcm.astype(np.float32) / 32768.0
+print("pcm sha256", hashlib.sha256(pcm.tobytes()).hexdigest(), "samples", len(x))
+
+full = proc.apply_transcription_request([x])
+ids = full["input_ids"][0].tolist()
+n = ids.count(proc.audio_token_id)
+first = ids.index(proc.audio_token_id)
+print("F", int(full["input_features_mask"].sum()), "N", n, "prompt", len(ids))
+print("prefix", ids[:first], "suffix", ids[first + n:])
+f = full["input_features"].float().numpy().tobytes()
+again = proc.apply_transcription_request([x])["input_features"].float().numpy().tobytes()
+print("deterministic", f == again)
+
+cut = 80000  # 5 s
+nf = cut // 160
+crop = proc.apply_transcription_request([x[:cut]])["input_features"][0].float()
+ref = full["input_features"][0].float()
+print("log-mel frames differing", torch.nonzero((crop[:nf] - ref[:nf]).abs().amax(1)).flatten().tolist())
+mask = torch.zeros(1, crop.shape[0], dtype=torch.long)
+mask[0, :nf] = 1
+a = normalize_per_feature(crop[None], mask)[0, :nf]
+b = normalize_per_feature(ref[None], full["input_features_mask"])[0, :nf]
+d = (a - b).abs().amax(1)
+print("normalized frames differing", int((d > 0).sum()), "max", float(d.max()))
+```
+
+CUDA toolchain smoke check (scratch crate, not committed): `candle-core = "=0.11.1"` with feature `cuda`, `cargo run --release` with `/usr/local/cuda/bin` (nvcc 13.0.88) on `PATH`. The program creates a `64 x 2688` by `2688 x 1856` BF16 matmul and an `exp` on `Device::new_cuda(0)`. It built and ran. The printed BF16-versus-F32 difference only confirms execution and is not an accuracy figure.
+
+Next step for option A (not run): download the pinned weights, verify the LFS sha256, load with `AutoModelForMultimodalLM.from_pretrained(..., revision=REV, dtype=torch.bfloat16)` on CUDA, run `generate(**inputs, do_sample=False, num_beams=1, max_new_tokens=512, output_logits=True)` on the fixture, and record the generated ids, the top-2 margin at each position, and the smallest speaker-probability distance to 0.5, with `torch` and CUDA versions.
