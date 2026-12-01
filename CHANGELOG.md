@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ver
 
 ## [Unreleased]
 
+### Added
+- `devl-candle`: Nemotron 3.5 Transcribe primitives (`nemotron_transcribe` module) for the pinned `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` revision: bounded per-tensor checkpoint loader, log-mel frontend, F32 ASR and diarization encoders with speaker activity and projector, and a Nemotron-H decoder (Mamba-2 chunked scan and recurrent step, mixture of experts, attention) with prompt prefill, greedy step, snapshot state, and replay restoration. Single-chunk clips only; no `DevlBackend` adapter yet. Greedy ids match the upstream BF16 reference on the CUDA fixture (`docs/ARCHITECTURE.md` Section 8.13).
+
 ## [0.2.0]
 
 ### Added

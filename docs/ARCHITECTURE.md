@@ -1272,9 +1272,9 @@ results.
 
 ## 8. State-Space ASR Candidate: Nemotron 3.5 Transcribe (v0.3.0)
 
-This section records the selection work for the additional state-space ASR backend planned for v0.3.0. It is a specification and feasibility record. No backend code exists for this model.
+This section records the selection work for the additional state-space ASR backend planned for v0.3.0. It is a specification and feasibility record, followed by the parity record of the first Rust primitives (8.13). No `DevlBackend` implementation exists for this model yet.
 
-**Status: checkpoint pinned as the target, upstream reference recorded, no Rust backend.** The checkpoint below is the only candidate found that matches the scope (offline ASR, autoregressive decoder with recurrent state, public weights). Its metadata, weight layout, frontend, and prompt were checked against primary sources. The pinned BF16 weights were loaded with the upstream Transformers implementation on the development machine's GPU, and a deterministic greedy reference transcript of a real-audio fixture was recorded (8.6, 8.12). This establishes that loading and reference inference are feasible upstream. It says nothing yet about a Rust implementation: `devl-candle` has no code for this model, and no Rust output has been compared with the reference. The milestone scope decision for the backend is in 8.10.
+**Status: checkpoint pinned as the target, upstream reference recorded, Rust loader, audio model, and scalar decoder primitives implemented and compared with the reference (8.13); no `DevlBackend` adapter.** The checkpoint below is the only candidate found that matches the scope (offline ASR, autoregressive decoder with recurrent state, public weights). Its metadata, weight layout, frontend, and prompt were checked against primary sources. The pinned BF16 weights were loaded with the upstream Transformers implementation on the development machine's GPU, and a deterministic greedy reference transcript of a real-audio fixture was recorded (8.6, 8.12). This establishes that loading and reference inference are feasible upstream. The Rust primitives in `devl-candle::nemotron_transcribe` reproduce the recorded greedy ids on the fixture (8.13). Session integration, routing, and batching are not implemented. The milestone scope decision for the backend is in 8.10.
 
 Conventions follow Section 6, with one addition:
 
@@ -1354,7 +1354,7 @@ Consequence: no encoder output or audio embedding can be reused across encodings
 - The ASR encoder attends over chunks of 500 encoder frames (40 s), each run with up to 50 extra frames (4 s) of context on each side, keeping only the chunk's own outputs. A clip of at most 40 s is a single bidirectional pass.
 - The diarization model uses the same chunking. Past 40 s it carries a speaker cache that selects frames with top-k scoring.
 - Speaker activity: sigmoid of the diarization logits, averaged over each 8-frame group, then compared with a hard threshold of 0.5. The binary activity vector is LayerNorm-ed and multiplied by a fixed sinusoidal table (8 x 1280). The result is added to the LayerNorm-ed ASR encoder output, which the projector maps to 2688.
-- The hard threshold is a discontinuity. A speaker probability within rounding distance of 0.5 can change the audio embeddings across devices or dtypes. A parity report must print the smallest distance to the threshold, in the same way the Qwen3-ASR report prints the smallest top-2 logit margin. The recorded reference (8.12) did not capture speaker probabilities, so that distance is not yet known for the fixture.
+- The hard threshold is a discontinuity. A speaker probability within rounding distance of 0.5 can change the audio embeddings across devices or dtypes. A parity report must print the smallest distance to the threshold, in the same way the Qwen3-ASR report prints the smallest top-2 logit margin. The 8.12 run did not capture speaker probabilities. The extended reference of 8.13 does: on the fixture the smallest distance is 0.036845 (frame 90, speaker 0).
 - Design: the first backend supports clips of at most 40 s (one chunk) and rejects longer audio with an error. Multi-chunk encoding and the speaker cache are a later extension.
 
 ### 8.6 Prompt, Stop Token, and Greedy Reference (Upstream, Observed)
@@ -1455,11 +1455,9 @@ Evidence obtained (Observed):
 
 Not obtained:
 
-- The smallest speaker-probability distance to the 0.5 threshold (8.5). The reference script did not capture diarization outputs. It must be added before the audio model parity work, by re-running the 8.12 procedure with a hook on the speaker-activity step.
-- Logit magnitudes and full logit vectors. Only top-2 margins were kept.
-- A second reference run. Run-to-run determinism of the BF16 GPU reference was not checked.
+- The smallest speaker-probability distance, full logit vectors, and a second reference run were not part of the 8.12 run. The extended run of 8.13 records them.
 - The optimized `causal_conv1d` and `mamba_ssm` kernels were not installed. Upstream logged that it fell back to its reference PyTorch implementations of the convolution, the chunked scan, and the recurrent update. The recorded ids are therefore those of the reference PyTorch path, which is also the closer match for a Rust port. A run with the optimized kernels may differ at low-margin positions.
-- No Rust code was written, and no Rust output has been compared with the reference.
+- At the time of 8.12, no Rust code existed. Section 8.13 records the Rust comparison.
 
 Loading constraint. On this machine CPU page cache and GPU allocations share the same 121 GiB, and the default loader stages the 67.5 GB file through a memory map. The recorded run required at least 80 GiB of available memory at start, and it read the weights with the safetensors `pread` backend instead of `mmap`, loaded tensors sequentially (`HF_DEACTIVATE_ASYNC_LOAD=1`), evicted the file from the page cache before loading, and capped the CUDA allocator at 68% of device memory. These change only how bytes reach the GPU, not the weights or the computation (8.12). A Rust loader on unified-memory hardware will face the same constraint and should read tensors one at a time rather than map the whole file.
 
@@ -1470,17 +1468,13 @@ Constraints that differ from the Qwen3-ASR contract:
 - **Observed**: `candle-core` 0.11.1 with feature `cuda` builds against CUDA 13.0 on the development machine (compute capability 12.1) and runs a BF16 matmul and an elementwise op on the GPU (8.11). This shows only that the toolchain path works. No model code was run.
 - Implementation size (Projection, from 8.3): a NeMo-style ASR encoder, the diarization encoder and head, the Nemotron-H language model (Mamba-2 mixer with chunked scan and recurrent update, MoE with the routing in 8.3, attention without positions), the replay cache, and a name-mapping loader. `candle-transformers` 0.11.1 contains a standalone `mamba2` model with both the chunked scan and the single-step update, but no Nemotron-H, no NeMo encoder, and no Sortformer model.
 
-### 8.10 Scope Decision Required
+### 8.10 v0.3.0 Scope
 
-Upstream feasibility is established. The pinned checkpoint loads and produces a deterministic-greedy reference transcript on the development machine with the upstream implementation (8.9, 8.12). The compatibility contract in 8.2 to 8.8 is specified, and nothing found conflicts with the `DevlBackend` contract or the replay design in 8.7.
-
-This does not mean `devl-rs` supports the model. There is no Rust implementation, and Rust-to-reference parity is unproven. The remaining risk is implementation size and BF16 GPU-only parity (8.9), not compatibility. Options for the maintainer:
-
-- **A. Keep this checkpoint as the v0.3.0 target.** The prerequisite named in the previous revision of this section (a recorded upstream BF16 greedy reference on accessible hardware) is now met. Parity is BF16 on CUDA only, on a machine with at least about 80 GiB of free accelerator-visible memory. The backend should be split into several issues (audio model and speaker activity, language model, replay cache, integration and parity). The first of them must extend the 8.12 script to record the speaker-threshold distance.
-- **B. Keep the replay rollback, defer the real checkpoint.** Implement the 8.7 replay cache and protocol tests in `devl-candle` against a small Nemotron-H-shaped model with deterministic synthetic weights, as v0.1.0 did for Whisper. Move real-checkpoint support and real-audio parity to a later milestone. This changes v0.3.0 scope and needs a roadmap decision.
-- **C. Drop the additional state-space backend from v0.3.0.** Also a roadmap change.
-
-Recommendation: A. The milestone decision to accept the size of that work for v0.3.0 is flagged here for the maintainer before any backend issue starts. This document does not change `docs/ROADMAP.md`.
+The pinned Nemotron checkpoint is the v0.3.0 target. The scalar Candle
+implementation supports single-chunk audio and has been validated against the
+upstream BF16 reference on CUDA for one fixture (8.13). The
+`DevlBackend` adapter and streaming parity validation are pending. Batching,
+multi-chunk audio, and alternate checkpoint variants are outside this scope.
 
 ### 8.11 Fixture and Local Procedure (Observed)
 
@@ -1678,3 +1672,73 @@ print(result["transcript"])
 ```
 
 Output files (not committed): `reference.json` (sha256 `d8be00ea60c44ee14a60b32b994e9a1bb4beb9c8523a144ef2db7d6e0c19ccdb`) and `reference-pread.log`. The ids and margins in 8.6 are copied from `reference.json`.
+
+### 8.13 Loader, Audio Model, and Scalar Decoder Primitives (Implemented, Observed)
+
+Code: `crates/devl-candle/src/nemotron_transcribe/` (`weights`, `config`, `frontend`, `audio`, `decoder`, `prompt`, `model`). These are model-specific scalar primitives. They do not implement `DevlBackend`; routing, the session adapter, batching, and server work are separate issues. Scope is the single-chunk path of 8.5 and the default prompt of 8.6.
+
+**Loader.** `CheckpointIndex` parses the safetensors header once and reads each requested tensor with one positioned read into a buffer of exactly its byte length, copies it to the device, and drops the buffer. The file is never memory mapped. `open_pinned` checks the pinned byte size. Only the tensors a component names are read: the multi-token prediction layers, the word-timestamp head, and the diarization model's copy of the frontend constants are never touched. `config.json` is parsed and every option the code does not implement (other activations, latent MoE projections, grouped routing, biases, tied embeddings, grouped audio key/value heads) is rejected at load.
+
+**Input boundaries.** One chunk means at most 500 padded encoder frames. The centered STFT adds one masked frame before padding to a multiple of 8, so the largest accepted clip is 639999 samples; 640000 samples (exactly 40 s) pad to 501 encoder frames and are rejected. The smallest clip is 160 samples (one valid frame). Samples must be finite and within `[-1, 1]`. When `F` is a multiple of 8 the padded features hold one fully masked encoder frame, which is masked as an attention key and dropped from the audio tokens, as upstream.
+
+**Numerics.** The extended reference run below records what upstream actually loaded and selected. The Rust code follows it:
+
+| Item | Upstream (Observed) | Rust |
+| --- | --- | --- |
+| Audio model and projector | F32 | F32 (BF16 weights widened exactly) |
+| Mamba-2 `A_log`, `D`, `dt_bias` | BF16 (stored F32, rounded at load) | BF16, same rounding |
+| Router weight and correction bias | F32 | F32; expert choice and weights on the host in F32 |
+| Routed experts | `grouped_mm` | per-expert BF16 matmuls, F32 weighted sum, one cast |
+| Attention (LM and audio) | `sdpa` | F32 scores and softmax; LM probabilities rounded to BF16 before the value product |
+| Mamba-2 paths | reference PyTorch chunked scan and recurrent update (no `mamba_ssm`) | the same two paths with the dtype order of 8.3 (decoder module docs) |
+| cuDNN TF32 | enabled (`allow_tf32` true); affects the F32 diarization upsampling convolution and the BF16 depthwise convolution | not emulated; both convolutions are explicit F32 sums |
+
+Known sources of last-bit differences: the frontend FFT runs in F64 on F32 inputs, cumulative sums and reductions use a different order, `rsqrt` is computed as `sqrt` then reciprocal, and the expert sum order differs. None of these is a different operation.
+
+**Replay restoration.** Every forward returns, per position, the pre-convolution `xBC` row and the raw `dt` row of each Mamba-2 block (`StepInputs`). `NemotronDecoder::advance_mamba` applies such rows to Mamba-2 states with the same function the single-token step uses, and `DecoderState::restore` installs the result and truncates attention keys and values. A `DecoderState` clone is a snapshot because Candle tensors are immutable. With `devl_core::ReplayHistory<Vec<MambaState>, StepInputs>` this is the 8.7 design; the `KvCache` adapter that wires it into `rollback_kv` is not part of this step. As 8.7 states, rows recorded by a multi-token (chunked) forward replay through the recurrent update and therefore round differently from the chunked pass that produced them; rows recorded by single-token steps replay bit for bit.
+
+**Deterministic fixture tests** (`crates/devl-candle/tests/nemotron_transcribe_decoder.rs`, tiny model with the block mix of the checkpoint and pseudo-random weights; CPU F32, plus one CUDA BF16 test under the `cuda` feature):
+
+- chunked scan against one recurrent step per token for prompt lengths 1 to 11 around a chunk size of 4 (hidden outputs and states within `1e-4`);
+- a prefill split into two multi-token forwards against one forward;
+- snapshot at `P`, five steps, replay of the first `m` rows for every `m`: states bitwise equal to the stepped states and the next logits bitwise equal, on CPU F32 and CUDA BF16;
+- `ReplayHistory` rollback to two tokens, a branch with different tokens, and rewind, bitwise equal to fresh decoding;
+- rejection without side effects of empty or misshapen input, out-of-vocabulary ids, restoration beyond the current length or with a wrong state count, short replay rows, foreign states, and missing or misshapen weights.
+
+Unit tests in the modules cover frame arithmetic, sample bounds, frontend padding and masking, the crop property of 8.4, the safetensors index, the per-bin normalization, the speaker table, masked padding encoder frames, and the prompt layout.
+
+**Extended upstream reference (Observed).** `crates/devl-candle/tests/tools/nemotron_transcribe_reference.py` (sha256 `92548cb27c61eb5a6fc83f8f1e54c5b57537917e7f25a4c547a161c1ab6f55bd`) repeats the 8.12 run with the same weight-reading changes and environment, and additionally records the speaker-threshold distance, the loaded dtypes and selected implementations, and intermediate tensors. Run once on 2026-12-01 on the hardware and software of 8.12 (repository base `04b1666`):
+
+```bash
+python -I nemotron_transcribe_reference.py CKPT --preflight
+HF_DEACTIVATE_ASYNC_LOAD=1 python -I nemotron_transcribe_reference.py CKPT 2>&1 | tee CKPT/parity-reference.log
+```
+
+Exit status 0. Prompt ids, the 53 generated ids, and all 53 top-2 margins are identical to `reference.json` of 8.12, so the BF16 reference reproduced across two runs. Smallest speaker distance to 0.5 over the 172 valid encoder frames: 0.036845 (frame 90, speaker 0, probability 0.463155); speaker 0 is active on 160 frames, the other seven slots on none. Outputs, not committed: `parity-reference.json` (sha256 `c482ad69f32ee3cb85f2b9522b47ca7194d1b1d0528667682439356ad48dd9df`), `parity-reference.safetensors` (sha256 `860bb4c0d30b5f4b88e1a7920000e65f618ca51080dc45b94f679867131698ad`), and `sample1.wav` (the decoded PCM16 fixture, sha256 `180f2007149c2a454f347e18c0f3033ff2a70b9b6c74b7b504b838f2f1fdd45c`).
+
+**Rust comparison (Observed).** `crates/devl-candle/tests/nemotron_transcribe_reference.rs`, BF16 language model and F32 audio model on the GB10 GPU (Candle 0.11.1, `cuda` feature, CUDA 13.0), the change that adds this section on base `04b1666`:
+
+```bash
+DEVL_NEMOTRON_CKPT=CKPT cargo test -p devl-candle --release --features cuda \
+  --test nemotron_transcribe_reference -- --nocapture
+```
+
+The test refuses to load unless at least 80 GiB are available. Observed `MemAvailable` fell from about 116 GB before the language-model load to a minimum of about 51.7 GB during the run and returned to about 119 GB after the process exited.
+
+| Stage | Result (max absolute difference against upstream) |
+| --- | --- |
+| Configuration | `config.json` parses to the pinned values; the checkpoint window equals the BF16-rounded symmetric Hann window |
+| Log-mel features (1376 x 128) | 2.40e-4 (values up to 16.6) |
+| Audio model on upstream features | ASR encoder output 6.68e-6; speaker logits 2.34e-3; speaker probabilities 5.96e-5; audio embeddings 1.91e-6 |
+| Audio model on Rust features | ASR encoder output 5.72e-6; speaker logits 2.35e-3; speaker probabilities 5.93e-5; audio embeddings 1.80e-6 |
+| Speaker activity | identical on all 172 x 8 entries; Rust smallest distance 0.0368477 (upstream 0.0368454), same frame and speaker |
+| Prompt | 223 ids identical to upstream |
+| Prompt embeddings (BF16) | 485 of 599424 values differ, by at most 7.8e-3 (one BF16 step), from audio embeddings rounding differently |
+| Each block alone on the upstream block input (prefill) | at most 1.0 on outputs up to 668; the largest difference per block stays within about one BF16 step of the block's output magnitude for all 23 Mamba-2, 23 MoE, and 6 attention blocks |
+| Full prefill, block by block | differences accumulate: block 0 1.6e-2, block 15 2.0, block 50 30.75 (outputs up to 568); final norm 4.44 (values up to 47.5) |
+| Logits, teacher-matched steps | per-step maximum difference median 3.6, largest 17.5 (step 46, logits up to 85.5) |
+| Greedy ids | all 53 ids, including the stop id, identical to upstream |
+| Rust top-2 margins | index 0: 4.0 (upstream 3.0); index 18: 5.125 (upstream 1.0); index 26: 5.5 (upstream 4.0); smallest Rust margin 4.0 |
+| Replay on the real model | state at `P` plus 19 replayed step rows equals the stepped state bit for bit; the next logits are bitwise equal |
+
+Reading: each block reproduces upstream to within BF16 rounding when given the same input, and the speaker threshold is not crossed. The growth over 52 blocks is consistent with accumulated differences in BF16 rounding and operation order. The top-2 margin at index 18 shifts from 1.0 to 5.125. The ids match on this fixture; the margin at index 18 shows that another clip, or another kernel choice upstream, can still flip a low-margin position. Exactness of this backend against upstream is therefore established for this fixture only, and later parity reports must print the first differing index with both margins.

@@ -5,7 +5,8 @@
 //! ([`whisper`]), and the [`CandleWhisperBackend`] implementation of
 //! [`DevlBackend`]. The [`qwen3_asr`] module holds the Qwen3-ASR audio
 //! frontend, windowed encoder, decoder, and the [`qwen3_asr::Qwen3AsrBackend`]
-//! implementation of [`DevlBackend`].
+//! implementation of [`DevlBackend`]. The [`nemotron_transcribe`] module holds the
+//! Nemotron 3.5 Transcribe loader, audio model, and Nemotron-H decoder primitives.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/njetty/devl-rs/main/assets/icon-ink.svg",
@@ -13,6 +14,7 @@
 )]
 
 pub mod mel;
+pub mod nemotron_transcribe;
 pub mod qwen3_asr;
 pub mod whisper;
 
