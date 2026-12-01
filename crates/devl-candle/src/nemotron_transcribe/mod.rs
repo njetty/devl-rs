@@ -2,8 +2,9 @@
 //!
 //! Model-specific building blocks for the pinned
 //! `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` checkpoint (`docs/ARCHITECTURE.md` Section 8).
-//! This module holds scalar primitives only. It does not implement [`devl_core::DevlBackend`];
-//! session integration is a separate step.
+//! The scalar primitives are wired into the DEVL protocol by [`NemotronTranscribeBackend`]
+//! ([`backend`]), which implements [`devl_core::DevlBackend`] with replay rollback on the scalar
+//! path. Batching and server routing are not implemented.
 //!
 //! - [`weights`]: safetensors header index with bounded per-tensor reads, checkpoint name mapping.
 //! - [`config`]: audio and language-model hyperparameters, single-chunk limits.
@@ -13,6 +14,7 @@
 //!   single-token recurrent step, per-token replay inputs, and the decoder state.
 //! - [`prompt`]: default transcription prompt ids around the audio placeholders.
 //! - [`model`]: full-model loading and greedy decoding over the primitives above.
+//! - [`backend`]: [`devl_core::DevlBackend`] adapter with [`devl_core::ReplayHistory`] rollback.
 //!
 //! Numerics follow the upstream Transformers 5.24.1 code path that produced the Section 8.12
 //! reference: the audio model and projector in F32, the language model in BF16 with Mamba-2
@@ -20,6 +22,7 @@
 //! state in F32. Bit-for-bit equality with the upstream CUDA kernels is not claimed.
 
 pub mod audio;
+pub mod backend;
 pub mod config;
 pub mod decoder;
 pub mod frontend;
@@ -30,13 +33,17 @@ pub mod weights;
 pub use audio::{
     AudioEncoder, AudioOutput, NemotronAudioModel, normalize_per_feature, speaker_embedding_table,
 };
+pub use backend::{
+    DEFAULT_MAX_GENERATED_TOKENS, NemotronAudioEncoding, NemotronBackendConfig,
+    NemotronDecodeState, NemotronTranscribeBackend,
+};
 pub use config::{
     AudioEncoderConfig, NemotronAudioConfig, NemotronTextConfig, TextBlockKind,
     encoder_frame_count, feature_frame_count, padded_feature_frames,
 };
 pub use decoder::{
-    DecoderState, ForwardOutput, LayerState, MambaInputs, MambaState, NemotronDecoder, StepInputs,
-    argmax,
+    DecoderState, ForwardOutput, LayerState, MambaInputs, MambaState, NemotronDecoder, ROW_TILE,
+    StepInputs, argmax,
 };
 pub use frontend::{MAX_SAMPLES, MIN_SAMPLES, NemotronFeatures, NemotronFrontend, SAMPLE_RATE_HZ};
 pub use model::{GreedyOutput, NemotronTranscribeModel, top_two_margin};

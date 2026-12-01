@@ -380,6 +380,12 @@ Per Section 2 (item 4) and Section 3 of arXiv:2611.20064v1, TTFS is minimized un
   - At verification, `verify_draft` forks/copies the cached block KV state from `encoding`, prefills only the uncached audio tail + prompt suffix + `draft[..k.saturating_sub(1)]`, and records `prompt_len` at the end of the prompt suffix.
   - `rollback_kv(kv, accepted_len)` truncates each Qwen3 decoder layer's `(k, v)` cache to `kv.prompt_len + accepted_len` and resets the RoPE position offset to `kv.prompt_len + accepted_len`, after which `decode_step` resumes autoregressive decoding identically to offline inference.
 
+### Nemotron 3.5 Transcribe (`NemotronTranscribeBackend`)
+
+- **Contract**: Section 8 specifies the checkpoint, frontend, prompt, decoder state, and replay design. The adapter is described in [8.14](#814-devlbackend-adapter-with-replay-rollback-implemented-observed); Section 8 takes precedence over this summary.
+- **Encoder behavior (whole-clip)**: per-bin feature normalization changes every frame when audio is appended (8.4), so `encode_audio` ignores `prior_encoding` and re-encodes the whole buffer. Clips are limited to one 40 s encoder chunk.
+- **Decoder state**: attention keys and values are truncated; Mamba-2 recurrent and convolution states are rebuilt from a prompt-boundary checkpoint by replaying recorded inputs through `devl_core::ReplayHistory`. The backend supplies the transitions; `devl-core` keeps the policy.
+
 ---
 
 ## 6. Qwen3-ASR Compatibility Contract (v0.2.0)
@@ -1272,9 +1278,9 @@ results.
 
 ## 8. State-Space ASR Candidate: Nemotron 3.5 Transcribe (v0.3.0)
 
-This section records the selection work for the additional state-space ASR backend planned for v0.3.0. It is a specification and feasibility record, followed by the parity record of the first Rust primitives (8.13). No `DevlBackend` implementation exists for this model yet.
+This section records the selection work for the additional state-space ASR backend planned for v0.3.0. It is a specification and feasibility record, followed by the parity record of the Rust primitives (8.13) and of the `DevlBackend` adapter (8.14).
 
-**Status: checkpoint pinned as the target, upstream reference recorded, Rust loader, audio model, and scalar decoder primitives implemented and compared with the reference (8.13); no `DevlBackend` adapter.** The checkpoint below is the only candidate found that matches the scope (offline ASR, autoregressive decoder with recurrent state, public weights). Its metadata, weight layout, frontend, and prompt were checked against primary sources. The pinned BF16 weights were loaded with the upstream Transformers implementation on the development machine's GPU, and a deterministic greedy reference transcript of a real-audio fixture was recorded (8.6, 8.12). This establishes that loading and reference inference are feasible upstream. The Rust primitives in `devl-candle::nemotron_transcribe` reproduce the recorded greedy ids on the fixture (8.13). Session integration, routing, and batching are not implemented. The milestone scope decision for the backend is in 8.10.
+**Status: checkpoint pinned as the target, upstream reference recorded, Rust loader, audio model, and scalar decoder primitives implemented and compared with the reference (8.13), `DevlBackend` adapter with replay rollback implemented and compared with the reference through `DevlSession` (8.14).** The checkpoint below is the only candidate found that matches the scope (offline ASR, autoregressive decoder with recurrent state, public weights). Its metadata, weight layout, frontend, and prompt were checked against primary sources. The pinned BF16 weights were loaded with the upstream Transformers implementation on the development machine's GPU, and a deterministic greedy reference transcript of a real-audio fixture was recorded (8.6, 8.12). This establishes that loading and reference inference are feasible upstream. The Rust primitives in `devl-candle::nemotron_transcribe` reproduce the recorded greedy ids on the fixture (8.13), and so does the backend through offline, streaming, and forced-rollback session runs (8.14). Server routing and batching are not implemented. The milestone scope decision for the backend is in 8.10.
 
 Conventions follow Section 6, with one addition:
 
@@ -1425,7 +1431,7 @@ Exactness. In exact arithmetic, a restored state equals the offline state after 
 - The cached rows come from the verification pass, whose lower layers used the chunked scan, so replayed state is not the state the reference reaches by stepping.
 - MoE top-6 selection, the attention softmax, and the speaker threshold (8.5) can flip on near-equal values.
 
-This is the same class of difference as the prefill-versus-decode caveat in Section 3, item 4, with more sources. A replay that re-runs accepted tokens through full `decode_step` calls would match the reference order exactly, but costs one decoder step per accepted token and removes the benefit of verification. It is useful only as a diagnostic mode. Parity reports must print the first differing index together with the reference top-2 margin, as in 6.16. The paper reports 95.0% and 95.1% byte-identical finals for this model on its two test sets, measured under the paper's own setup (Table 2). That figure was not reproduced here.
+This is the same class of difference as the prefill-versus-decode caveat in Section 3, item 4, with more sources. A replay that re-runs accepted tokens through full `decode_step` calls would match the reference order exactly, but costs one decoder step per accepted token and removes the benefit of verification. It is useful only as a diagnostic mode. The backend of 8.14 removes the first two items for generated positions without serial weight passes: verification runs the single-token recurrence and attention per position on projections batched in fixed-size row tiles, so its rows, its recorded inputs, and the replayed states equal stepped decoding bit for bit; only the prompt prefill uses the chunked scan, as the offline reference does. Parity reports must print the first differing index together with the reference top-2 margin, as in 6.16. The paper reports 95.0% and 95.1% byte-identical finals for this model on its two test sets, measured under the paper's own setup (Table 2). That figure was not reproduced here.
 
 The text prefix before the first audio token (43 tokens) does not depend on audio. Its decoder state could be computed once per backend and reused as the starting point of every prefill. This is optional and must be checked against the whole-prompt prefill.
 
@@ -1473,7 +1479,9 @@ Constraints that differ from the Qwen3-ASR contract:
 The pinned Nemotron checkpoint is the v0.3.0 target. The scalar Candle
 implementation supports single-chunk audio and has been validated against the
 upstream BF16 reference on CUDA for one fixture (8.13). The
-`DevlBackend` adapter and streaming parity validation are pending. Batching,
+`DevlBackend` adapter with replay rollback is implemented and its offline and
+streaming session output was compared with the same reference (8.14). Server
+routing, batching,
 multi-chunk audio, and alternate checkpoint variants are outside this scope.
 
 ### 8.11 Fixture and Local Procedure (Observed)
@@ -1675,7 +1683,7 @@ Output files (not committed): `reference.json` (sha256 `d8be00ea60c44ee14a60b32b
 
 ### 8.13 Loader, Audio Model, and Scalar Decoder Primitives (Implemented, Observed)
 
-Code: `crates/devl-candle/src/nemotron_transcribe/` (`weights`, `config`, `frontend`, `audio`, `decoder`, `prompt`, `model`). These are model-specific scalar primitives. They do not implement `DevlBackend`; routing, the session adapter, batching, and server work are separate issues. Scope is the single-chunk path of 8.5 and the default prompt of 8.6.
+Code: `crates/devl-candle/src/nemotron_transcribe/` (`weights`, `config`, `frontend`, `audio`, `decoder`, `prompt`, `model`). These are model-specific scalar primitives. They do not implement `DevlBackend` themselves; the adapter is described in 8.14, and routing, batching, and server work are separate issues. Scope is the single-chunk path of 8.5 and the default prompt of 8.6.
 
 **Loader.** `CheckpointIndex` parses the safetensors header once and reads each requested tensor with one positioned read into a buffer of exactly its byte length, copies it to the device, and drops the buffer. The file is never memory mapped. `open_pinned` checks the pinned byte size. Only the tensors a component names are read: the multi-token prediction layers, the word-timestamp head, and the diarization model's copy of the frontend constants are never touched. `config.json` is parsed and every option the code does not implement (other activations, latent MoE projections, grouped routing, biases, tied embeddings, grouped audio key/value heads) is rejected at load.
 
@@ -1695,7 +1703,7 @@ Code: `crates/devl-candle/src/nemotron_transcribe/` (`weights`, `config`, `front
 
 Known sources of last-bit differences: the frontend FFT runs in F64 on F32 inputs, cumulative sums and reductions use a different order, `rsqrt` is computed as `sqrt` then reciprocal, and the expert sum order differs. None of these is a different operation.
 
-**Replay restoration.** Every forward returns, per position, the pre-convolution `xBC` row and the raw `dt` row of each Mamba-2 block (`StepInputs`). `NemotronDecoder::advance_mamba` applies such rows to Mamba-2 states with the same function the single-token step uses, and `DecoderState::restore` installs the result and truncates attention keys and values. A `DecoderState` clone is a snapshot because Candle tensors are immutable. With `devl_core::ReplayHistory<Vec<MambaState>, StepInputs>` this is the 8.7 design; the `KvCache` adapter that wires it into `rollback_kv` is not part of this step. As 8.7 states, rows recorded by a multi-token (chunked) forward replay through the recurrent update and therefore round differently from the chunked pass that produced them; rows recorded by single-token steps replay bit for bit.
+**Replay restoration.** Every forward returns, per position, the pre-convolution `xBC` row and the raw `dt` row of each Mamba-2 block (`StepInputs`). `NemotronDecoder::advance_mamba` applies such rows to Mamba-2 states with the same function the single-token step uses, and `DecoderState::restore` installs the result and truncates attention keys and values. A `DecoderState` clone is a snapshot because Candle tensors are immutable. With `devl_core::ReplayHistory<Vec<MambaState>, StepInputs>` this is the 8.7 design; the `KvCache` adapter that wires it into `rollback_kv` is described in 8.14. Rows recorded by a chunked forward replay through the recurrent update and therefore round differently from the chunked pass that produced them (8.7); rows recorded by single-token steps or by the stepped multi-position forward of 8.14 replay bit for bit.
 
 **Deterministic fixture tests** (`crates/devl-candle/tests/nemotron_transcribe_decoder.rs`, tiny model with the block mix of the checkpoint and pseudo-random weights; CPU F32, plus one CUDA BF16 test under the `cuda` feature):
 
@@ -1703,6 +1711,7 @@ Known sources of last-bit differences: the frontend FFT runs in F64 on F32 input
 - a prefill split into two multi-token forwards against one forward;
 - snapshot at `P`, five steps, replay of the first `m` rows for every `m`: states bitwise equal to the stepped states and the next logits bitwise equal, on CPU F32 and CUDA BF16;
 - `ReplayHistory` rollback to two tokens, a branch with different tokens, and rewind, bitwise equal to fresh decoding;
+- the stepped multi-position forward of 8.14 over 1, 2, 15, 16, 17, and 35 positions against single-token forwards (outputs, states, and replay rows bitwise equal; rows unchanged by a different suffix; replay of its rows bitwise equal to stepping), on CPU F32 and CUDA BF16;
 - rejection without side effects of empty or misshapen input, out-of-vocabulary ids, restoration beyond the current length or with a wrong state count, short replay rows, foreign states, and missing or misshapen weights.
 
 Unit tests in the modules cover frame arithmetic, sample bounds, frontend padding and masking, the crop property of 8.4, the safetensors index, the per-bin normalization, the speaker table, masked padding encoder frames, and the prompt layout.
@@ -1742,3 +1751,76 @@ The test refuses to load unless at least 80 GiB are available. Observed `MemAvai
 | Replay on the real model | state at `P` plus 19 replayed step rows equals the stepped state bit for bit; the next logits are bitwise equal |
 
 Reading: each block reproduces upstream to within BF16 rounding when given the same input, and the speaker threshold is not crossed. The growth over 52 blocks is consistent with accumulated differences in BF16 rounding and operation order. The top-2 margin at index 18 shifts from 1.0 to 5.125. The ids match on this fixture; the margin at index 18 shows that another clip, or another kernel choice upstream, can still flip a low-margin position. Exactness of this backend against upstream is therefore established for this fixture only, and later parity reports must print the first differing index with both margins.
+
+**Re-run after the stepped path of 8.14 (Observed).** The single-token step now multiplies weights in 16-row tiles (8.14), which changes the rounding of every generated position; prefill, audio, and frontend code are unchanged. The same test (sha256 `823c425d78f98f977a862aec4770c3d6c33d928e96997975de62b097cd84d4ca`, unchanged) was run once on 2026-12-01 on base `e7c110a` plus that change, same hardware and software. Exit status 0. Stages 1 to 3 and the isolated-block rows reproduce the values in the table. Changed rows: teacher-matched step logits differ by a per-step maximum with median 3.0 and largest 19.125 (step 46); Rust top-2 margins are 4.0 at index 0, 1.25 at index 18 (upstream 1.0), and 6.5 at index 26 (upstream 4.0), smallest 1.25 at index 18. All 53 greedy ids, including the stop id, still equal upstream, and replay to `P + 19` is still bitwise equal with bitwise equal next logits.
+
+### 8.14 `DevlBackend` Adapter with Replay Rollback (Implemented, Observed)
+
+Code: `crates/devl-candle/src/nemotron_transcribe/backend.rs` (`NemotronTranscribeBackend`, `NemotronBackendConfig`, `NemotronAudioEncoding`, `NemotronDecodeState`) and the stepped path of `decoder.rs` (`NemotronDecoder::forward_steps`, `ROW_TILE`). Scalar path only: the batched `DevlBackend` hooks keep their scalar defaults, and the backend is not routed through `devl-server`. The adapter contains no verification policy, prefix selection, or stop decision; those remain in `devl-core`.
+
+| Method | Behavior |
+| --- | --- |
+| `encode_audio` | Ignores `prior_encoding` (8.4). Rejects clips outside `MIN_SAMPLES..=max_audio_samples` (default and maximum 639999 samples) and non-finite or out-of-range samples. Runs the frontend and audio model on the whole clip and stores the `P x 2688` prompt embeddings in the model dtype, the audio token count, and the smallest speaker-threshold distance. |
+| `new_kv_cache` | Empty state; allocates nothing on the device. |
+| `verify_draft` | Prefills the `P` prompt rows in one chunked forward (the same call the offline driver makes, so the state at `P` and `argmax_tokens[0]` equal the offline ones bit for bit), records the Mamba-2 states at `P` as the `ReplayHistory` checkpoint, then feeds `draft[..k - 1]` in one stepped forward and records each position's replay inputs. Returns `k.max(1)` argmax ids. |
+| `rollback_kv(kv, m)` | Replays retained inputs `0..m` onto the checkpoint through the recurrent update (recurrent and convolution state) and truncates the attention keys and values to `P + m`. `m` equal to the held length is a no-op; `m = 0` restores the checkpoint without replay. |
+| `decode_step` | One stepped forward of one token; appends that position's replay inputs. |
+| `eos_token` / `is_eos_token` | 11, default predicate. |
+
+**Stepped forward.** The single-token step and the multi-position verification share one implementation, `forward_steps`, which computes `n` positions with the numerics of `n` single-token steps:
+
+- Every product with weights (Mamba-2 input and output projections, router, routed experts per expert, shared experts, attention projections, and the head in `logits`) runs on tiles of exactly `ROW_TILE` = 16 rows; the last tile is zero-padded. A single-token step multiplies one row padded to 16.
+- The Mamba-2 convolution, `dt`, decay, and `dt * B * x` terms are elementwise and run on all positions at once. The F32 state recurrence and the `C` contraction run position by position with single-step shapes. Replay (`advance_mamba`) uses the same function.
+- Attention projects all positions in tiles, then computes each position's scores, softmax, and value product over the keys up to and including that position, with single-step shapes.
+
+Weight reads therefore stay batched over the draft (one weight pass per 16-row tile instead of one per position), while the per-position work is limited to the recurrent update and attention scores. In exact arithmetic this is the computation of the previous chunked verification; in floating point a row's result no longer depends on the other rows.
+
+**Diagnosis of the chunked verification (Observed).** Before this change, verification fed the draft through the chunked path (whole-draft matrix products, chunked scan, routed experts as one product per expert over the rows routed to it). On the real fixture a seeded draft with a wrong id at 40 produced a verification argmax of 1044 instead of 3950 at index 18, before the injected id, with the two BF16 logits exactly equal; with the wrong id at 20 the same 52-position verification gave 3950 with a margin of 17.625, although rows 0 to 18 of both drafts hold the same ids. Row 18 therefore depended on later draft ids. Shape probes with random tensors on the GB10 (BF16 `[M, 2688] x [2688, 1856]` and its transposed-weight form, F32 of the same shape, Candle 0.11.1, CUDA 13.0; and CPU F32 and BF16) showed:
+
+| Operation | Row 0 with other rows changed, `M` fixed (16 or 52) | Row 0 for `M` from 2 to 300 against `M = 1` |
+| --- | --- | --- |
+| Matrix product, CUDA BF16 | bitwise equal, also when moved to the last row | 1 to 4 of 1856 values differ, 666 for the transposed form at `M` 31 and 32; the classes change with `M` |
+| Matrix product, CUDA F32 | bitwise equal | 1652 to 1763 of 1856 values differ |
+| Matrix product, CPU F32 | bitwise equal | 1765 to 1796 of 1856 values differ (equal for all `M >= 2`) |
+| RMSNorm, sum over the 6 expert slots, softmax (CPU and CUDA) | bitwise equal | bitwise equal |
+
+So a row's bits depend on the row count of each product, not on the other rows' values. Both seeded drafts have 52 positions, so every product of the chunked verification had the same shape except the per-expert products, whose row counts follow the routing of all positions; drafts of different lengths also change the dense products and the chunk padding. The tiny CPU model reproduces the length case: with the chunked verification, a 17-id draft that shares its first 5 ids with a 35-id draft gives different logits on the 6 rows that depend only on those ids (the equal-length cases of the regression below passed there on the tiny model). Fixed-size tiles remove the dependence; per-position recurrence and attention scores remove the remaining difference from stepping.
+
+Invariants, each covered by `crates/devl-candle/tests/nemotron_transcribe_backend.rs` (tiny model with the checkpoint's block kinds, CPU F32) and `nemotron_transcribe_decoder.rs` (also CUDA BF16):
+
+- A verified state holds `P + k - 1` positions in every attention block and `k - 1` replay inputs; an empty draft holds `P`.
+- The checkpoint equals the offline prompt state bit for bit, and rollback to `0` restores it bit for bit for every `k`.
+- Verification logits of a 35-id draft equal the logits of `verify_draft(&draft[..1])` followed by 34 `decode_step`s bit for bit, and so does the verified state. Rollback to `33`, `17`, `16`, `15`, `3`, and `0` gives the stepped state bit for bit.
+- Drafts that share a prefix with that draft and differ after it (equal length, split at 3, 16, and 18; shorter, 17 ids split at 5 and 12 ids split at 9) give bitwise equal argmax ids and logits on the shared rows.
+- Inputs recorded by `decode_step` or by verification replay bit for bit, including after a branch.
+- Every error (rollback beyond the held length, out-of-vocabulary ids, a foreign or different encoding, a decode before verification, exceeding `max_generated_tokens`) leaves the decoder state bit for bit unchanged. A state is bound to the identity of the encoding it was verified with, not to an equal encoding.
+- Production `DevlSession` runs equal offline greedy decoding for streaming drafts (with replayed rollbacks), a seeded rejected suffix, an empty draft, reset, and two interleaved sessions on one backend.
+
+Memory (Projection from shapes): per verified state about 47 MiB each for the Mamba-2 checkpoint and current state (shared where unchanged), 6 KiB of attention keys and values per position, and about 279 KiB of replay inputs per generated position, stored in a compact buffer for each forward; keeping any view into that buffer retains it. The stepped forward additionally holds, per Mamba-2 block and only during the call, the `dt * B * x` terms of all fed positions (1 MiB in BF16 plus 2 MiB in F32 per position). `max_generated_tokens` (default 512) bounds the retained inputs and must be at least `SessionConfig::max_tokens - 1`.
+
+**Real-checkpoint comparison (Observed).** `crates/devl-candle/tests/nemotron_transcribe_backend_reference.rs` (sha256 `be9798f89daad340d2ecf819a287b209d57be852a7053e38c24378ed4dc125ba`), BF16 language model and F32 audio model on the GB10 GPU of 8.11 (driver 580.178.04, CUDA 13.0, Candle 0.11.1, rustc 1.100.0), checkpoint and fixture of 8.12, compared with `reference.json` of 8.12. Run on 2026-12-01 on repository base `e7c110a` plus this change:
+
+```bash
+DEVL_NEMOTRON_CKPT=CKPT cargo test -p devl-candle --release --features cuda \
+  --test nemotron_transcribe_backend_reference -- --nocapture
+```
+
+The run refused to start below 80 GiB `MemAvailable`, loaded once (55.2 s; `MemAvailable` about 52 GB while loaded), finished in 113.5 s, and left no process behind. A first run of the same change without section 5 of the test gave the same results for sections 1 to 4.
+
+| Path | Result against the 53 upstream ids |
+| --- | --- |
+| Rust offline greedy (`NemotronTranscribeModel::greedy`) | equal; smallest Rust top-2 margin 1.25 at index 18 (upstream 1.0) |
+| Backend offline (`verify_draft(&[])`, then `decode_step`) | equal, and equal to the Rust driver |
+| Streaming `DevlSession`, 2 s cadence, promotion off | equal; 8 verifications, 6 rejected drafts, 2 replayed rollbacks; commit accepted 53 of 53 draft ids in one verification |
+| Streaming `DevlSession`, promotion on | equal; same drafts, commit promoted the stop-terminated draft |
+| Seeded draft, wrong id at 1 | equal; rollback 52 to 1 (replayed), 51 decode steps |
+| Seeded draft, wrong id at 20 | equal; rollback 52 to 20 (replayed), 32 decode steps |
+| Seeded draft, wrong id at 40 | equal; rollback 52 to 40 (replayed), 12 decode steps |
+| Seeded complete reference draft (promotion disabled) | equal; all 53 accepted in one verification, no decode step |
+| Seeded 30-id reference prefix | equal; 23 decode steps |
+| Verification of the 53-id reference draft | 53 logit rows bitwise equal to the 53 rows of the backend offline path (prefill, then `decode_step`) |
+| Drafts sharing a prefix with it: wrong id at 1, 20, 40; prefixes of 19 and 30 ids | logits bitwise equal on every shared row (0 to 1, 0 to 20, 0 to 40, 0 to 18, 0 to 29) |
+
+Timing from the same run (wall clock, including the 223-row prompt prefill, not a benchmark): one verification of 53 ids 1.42 s, of 30 ids 1.23 s, of 19 ids 1.12 s; the backend offline path (prefill plus 52 decode steps) 3.8 s. No timing of the previous chunked verification was taken with this build, so no speed comparison is claimed.
+
+Consequences: on this fixture the backend reproduces upstream on every path, and the verification argmax at each position is, bit for bit, the argmax the offline driver computes there, independent of the rest of the draft. Upstream parity itself remains per fixture: the offline Rust kernels round differently from upstream (8.13), and the smallest Rust margin on this fixture is 1.25 at the position where upstream's is 1.0.

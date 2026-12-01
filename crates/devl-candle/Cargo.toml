@@ -1,6 +1,6 @@
 [package]
 name = "devl-candle"
-description = "Candle inference backend for devl-rs (Whisper and Qwen3-ASR)"
+description = "Candle inference backend for devl-rs (Whisper, Qwen3-ASR, and Nemotron 3.5 Transcribe)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

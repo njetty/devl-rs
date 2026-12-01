@@ -139,4 +139,14 @@ mod tests {
             151_645
         );
     }
+
+    #[cfg(feature = "candle")]
+    #[test]
+    fn exposes_nemotron_transcribe_backend_behind_the_candle_feature() {
+        fn assert_backend<B: DevlBackend + Send + Sync>() {}
+        assert_backend::<crate::candle::nemotron_transcribe::NemotronTranscribeBackend>();
+        let config = crate::candle::nemotron_transcribe::NemotronBackendConfig::default();
+        assert_eq!(config.eos_token, 11);
+        assert_eq!(config.max_audio_samples, 639_999);
+    }
 }

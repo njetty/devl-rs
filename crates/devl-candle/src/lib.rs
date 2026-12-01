@@ -6,7 +6,9 @@
 //! [`DevlBackend`]. The [`qwen3_asr`] module holds the Qwen3-ASR audio
 //! frontend, windowed encoder, decoder, and the [`qwen3_asr::Qwen3AsrBackend`]
 //! implementation of [`DevlBackend`]. The [`nemotron_transcribe`] module holds the
-//! Nemotron 3.5 Transcribe loader, audio model, and Nemotron-H decoder primitives.
+//! Nemotron 3.5 Transcribe loader, audio model, Nemotron-H decoder primitives, and the
+//! [`nemotron_transcribe::NemotronTranscribeBackend`] implementation of [`DevlBackend`]
+//! with replay rollback.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/njetty/devl-rs/main/assets/icon-ink.svg",
