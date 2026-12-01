@@ -57,17 +57,18 @@ impl Attention {
         })
     }
 
-    /// `x` is `[len, hidden]`. Returns the attention output and this layer's updated cache.
+    /// `x` is `[batch * len, hidden]`. Returns the attention output and this layer's updated cache.
     fn forward(
         &self,
         x: &Tensor,
+        batch: usize,
         past: Option<&LayerKv>,
         rope: &Rope,
         mask: Option<&Tensor>,
     ) -> candle_core::Result<(Tensor, LayerKv)> {
-        let len = x.dim(0)?;
+        let len = x.dim(0)? / batch;
         let split = |y: Tensor, heads: usize| -> candle_core::Result<Tensor> {
-            y.reshape((1, len, heads, self.head_dim))?
+            y.reshape((batch, len, heads, self.head_dim))?
                 .transpose(1, 2)?
                 .contiguous()
         };
@@ -96,7 +97,7 @@ impl Attention {
         let ctx = probs
             .matmul(&v_rep)?
             .transpose(1, 2)?
-            .reshape((len, self.heads * self.head_dim))?;
+            .reshape((batch * len, self.heads * self.head_dim))?;
         Ok((self.o_proj.forward(&ctx)?, LayerKv { k: k_all, v: v_all }))
     }
 }
@@ -144,6 +145,23 @@ impl Layer {
             )?,
         })
     }
+
+    fn forward(
+        &self,
+        x: &Tensor,
+        batch: usize,
+        past: Option<&LayerKv>,
+        rope: &Rope,
+        mask: Option<&Tensor>,
+    ) -> candle_core::Result<(Tensor, LayerKv)> {
+        let normed = self.input_layernorm.forward(x)?;
+        let (attn, kv) = self.attn.forward(&normed, batch, past, rope, mask)?;
+        let x = (x + attn)?;
+        let mlp = self
+            .mlp
+            .forward(&self.post_attention_layernorm.forward(&x)?)?;
+        Ok(((x + mlp)?, kv))
+    }
 }
 
 /// Rotate-half RoPE tables for a run of consecutive absolute positions.
@@ -177,10 +195,17 @@ impl Rope {
         })
     }
 
-    /// `x` is `[1, heads, len, head_dim]`.
+    /// `x` is `[batch, heads, len, head_dim]`.
     fn apply(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         candle_nn::rotary_emb::rope(&x.contiguous()?, &self.cos, &self.sin)
     }
+}
+
+/// One append to an immutable, nonempty prefix prepared by the backend.
+pub(crate) struct VerifyInput<'a> {
+    pub(crate) prefix: &'a Qwen3AsrKvCache,
+    pub(crate) embeds: Tensor,
+    pub(crate) logit_rows: usize,
 }
 
 /// Qwen3-ASR text decoder: prefill, incremental greedy step, and head.
@@ -405,16 +430,8 @@ impl Qwen3AsrDecoder {
         let mut x = embeds.to_dtype(self.dtype)?.to_device(&self.device)?;
         let mut updated = Vec::with_capacity(self.layers.len());
         for (index, layer) in self.layers.iter().enumerate() {
-            let normed = layer.input_layernorm.forward(&x)?;
-            let (attn, kv) =
-                layer
-                    .attn
-                    .forward(&normed, cache.layer(index), &rope, mask.as_ref())?;
-            x = (x + attn)?;
-            let mlp = layer
-                .mlp
-                .forward(&layer.post_attention_layernorm.forward(&x)?)?;
-            x = (x + mlp)?;
+            let (next, kv) = layer.forward(&x, 1, cache.layer(index), &rope, mask.as_ref())?;
+            x = next;
             updated.push(kv);
         }
         let logits = if tail == 0 {
@@ -426,6 +443,111 @@ impl Qwen3AsrDecoder {
         };
         cache.commit(updated, len);
         Ok(logits)
+    }
+
+    /// Append a batch of prepared rows with nonempty cached prefixes.
+    pub(crate) fn prefill_batch(
+        &self,
+        rows: &[VerifyInput<'_>],
+    ) -> Result<Vec<(Tensor, Qwen3AsrKvCache)>, Qwen3AsrError> {
+        let batch = rows.len();
+        let prefix = rows.iter().map(|row| row.prefix.len()).max().unwrap();
+        let lens: Vec<_> = rows.iter().map(|row| row.embeds.dims()[0]).collect();
+        let len = *lens.iter().max().unwrap();
+        let total = prefix + len;
+        let mut masks = Vec::with_capacity(batch * len * total);
+        let mut ropes = Vec::with_capacity(batch);
+        let mut inputs = Vec::with_capacity(batch);
+        for (row, &real_len) in rows.iter().zip(&lens) {
+            let left = prefix - row.prefix.len();
+            for query in 0..len {
+                // Padded queries still see valid keys, avoiding all-masked softmax.
+                // Their own keys are masked for every query and their outputs are discarded.
+                let end = prefix + query.min(real_len - 1);
+                masks.extend((0..total).map(|key| {
+                    if (left..=end).contains(&key) {
+                        0.0
+                    } else {
+                        f32::NEG_INFINITY
+                    }
+                }));
+            }
+            ropes.push(Rope::new(
+                &self.inv_freq,
+                row.prefix.len(),
+                len,
+                self.dtype,
+                &self.device,
+            )?);
+            inputs.push(row.embeds.pad_with_zeros(0, 0, len - real_len)?);
+        }
+        let mask = Tensor::from_vec(masks, (batch, 1, len, total), &self.device)?;
+        let rope = Rope {
+            cos: Tensor::stack(&ropes.iter().map(|r| &r.cos).collect::<Vec<_>>(), 0)?,
+            sin: Tensor::stack(&ropes.iter().map(|r| &r.sin).collect::<Vec<_>>(), 0)?,
+        };
+        let mut x = Tensor::cat(&inputs, 0)?;
+        let mut caches = vec![Vec::with_capacity(self.layers.len()); batch];
+        for (index, layer) in self.layers.iter().enumerate() {
+            let pack = |get: fn(&LayerKv) -> &Tensor| -> candle_core::Result<Tensor> {
+                let parts = rows
+                    .iter()
+                    .map(|row| {
+                        let kv = row.prefix.layer(index).expect("prepared prefix layer");
+                        get(kv).pad_with_zeros(2, prefix - row.prefix.len(), 0)
+                    })
+                    .collect::<candle_core::Result<Vec<_>>>()?;
+                Tensor::cat(&parts, 0)
+            };
+            let past = LayerKv {
+                k: pack(|kv| &kv.k)?,
+                v: pack(|kv| &kv.v)?,
+            };
+            let (next, kv) = layer.forward(&x, batch, Some(&past), &rope, Some(&mask))?;
+            x = next;
+            for (i, ((row, cache), &real_len)) in
+                rows.iter().zip(&mut caches).zip(&lens).enumerate()
+            {
+                let row_len = row.prefix.len() + real_len;
+                let left = prefix - row.prefix.len();
+                // Copy the logical span so a returned cache retains no packed storage.
+                cache.push(LayerKv {
+                    k: kv
+                        .k
+                        .narrow(0, i, 1)?
+                        .narrow(2, left, row_len)?
+                        .force_contiguous()?,
+                    v: kv
+                        .v
+                        .narrow(0, i, 1)?
+                        .narrow(2, left, row_len)?
+                        .force_contiguous()?,
+                });
+            }
+        }
+
+        let tails = rows
+            .iter()
+            .zip(&lens)
+            .enumerate()
+            .map(|(i, (row, &real_len))| {
+                x.narrow(0, i * len + real_len - row.logit_rows, row.logit_rows)
+            })
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        let hidden = self.norm.forward(&Tensor::cat(&tails, 0)?)?;
+        let logits = self.lm_head.forward(&hidden)?.to_dtype(DType::F32)?;
+        let mut start = 0;
+        rows.iter()
+            .zip(lens)
+            .zip(caches)
+            .map(|((row, real_len), layers)| {
+                let mut cache = self.new_cache();
+                cache.commit(layers, row.prefix.len() + real_len);
+                let output = logits.narrow(0, start, row.logit_rows)?;
+                start += row.logit_rows;
+                Ok((output, cache))
+            })
+            .collect()
     }
 
     /// Append `embeds` to the cache without computing logits.
