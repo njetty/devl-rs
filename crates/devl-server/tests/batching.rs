@@ -28,11 +28,56 @@ const SAMPLE_VALUE: i16 = 100;
 /// Disables cadence drafts for tests that only exercise commits.
 const NO_DRAFTS: u64 = 1 << 40;
 
-/// Mock wrapper that counts live clones (to prove sessions are dropped) and
-/// forwards the batch hooks.
+/// Mock wrapper that counts live clones (to prove sessions are dropped),
+/// forwards the batch hooks, and carries the panic probes.
 struct Tracked {
     inner: MockBackend,
     live: Arc<AtomicUsize>,
+    probe: Arc<Probe>,
+}
+
+/// One-shot panic instrumentation shared by every clone of a backend.
+#[derive(Default)]
+struct Probe {
+    /// Parks the next `encode_audio` call, then panics.
+    encode_panic: Mutex<Option<Parker>>,
+    /// Parks the first clone dropped while its thread unwinds.
+    unwind_drop: Mutex<Option<Parker>>,
+}
+
+/// Worker side of a [`Gate`].
+struct Parker {
+    entered: Sender<()>,
+    release: Receiver<()>,
+}
+
+impl Parker {
+    fn park(self) {
+        let _ = self.entered.send(());
+        let _ = self.release.recv_timeout(WAIT);
+    }
+}
+
+fn parker() -> (Parker, Gate) {
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel();
+    let parker = Parker {
+        entered: entered_tx,
+        release: release_rx,
+    };
+    (parker, Gate { entered, release })
+}
+
+impl Probe {
+    fn arm(slot: &Mutex<Option<Parker>>) -> Gate {
+        let (parker, gate) = parker();
+        *slot.lock().unwrap() = Some(parker);
+        gate
+    }
+
+    fn take(slot: &Mutex<Option<Parker>>) -> Option<Parker> {
+        slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
 }
 
 impl Clone for Tracked {
@@ -41,12 +86,18 @@ impl Clone for Tracked {
         Self {
             inner: self.inner.clone(),
             live: Arc::clone(&self.live),
+            probe: Arc::clone(&self.probe),
         }
     }
 }
 
 impl Drop for Tracked {
     fn drop(&mut self) {
+        if thread::panicking()
+            && let Some(parker) = Probe::take(&self.probe.unwind_drop)
+        {
+            parker.park();
+        }
         self.live.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -67,6 +118,10 @@ impl DevlBackend for Tracked {
         self.inner.new_kv_cache()
     }
     fn encode_audio(&self, pcm: &[f32], prior: Option<&Enc>) -> Result<Enc, Err> {
+        if let Some(parker) = Probe::take(&self.probe.encode_panic) {
+            parker.park();
+            panic!("injected encoder panic");
+        }
         self.inner.encode_audio(pcm, prior)
     }
     fn verify_draft(&self, e: &Enc, kv: &mut Kv, d: &[TokenId]) -> Result<VerifyOutput, Err> {
@@ -149,12 +204,25 @@ fn text(tokens: &[TokenId]) -> String {
 type Coord = Coordinator<Tracked>;
 
 fn coordinator(backend: MockBackend, config: CoordinatorConfig) -> (Coord, Arc<AtomicUsize>) {
+    let (c, live, _) = probed(backend, text, config);
+    (c, live)
+}
+
+/// Like [`coordinator`], with a custom detokenizer and the backend's probe.
+fn probed(
+    backend: MockBackend,
+    detokenizer: impl Fn(&[TokenId]) -> String + Send + Sync + 'static,
+    config: CoordinatorConfig,
+) -> (Coord, Arc<AtomicUsize>, Arc<Probe>) {
     let live = Arc::new(AtomicUsize::new(1));
+    let probe = Arc::new(Probe::default());
     let tracked = Tracked {
         inner: backend,
         live: Arc::clone(&live),
+        probe: Arc::clone(&probe),
     };
-    (Coordinator::new(tracked, text, config).unwrap(), live)
+    let c = Coordinator::new(tracked, detokenizer, config).unwrap();
+    (c, live, probe)
 }
 
 fn batched(max_batch_size: usize) -> CoordinatorConfig {
@@ -538,6 +606,176 @@ fn backend_panic_fails_the_batch_rows_and_the_lane_recovers() {
         (2_400, reference(&[], 2_400))
     );
     drop(b);
+    assert_clean(&c, &live);
+}
+
+/// Two lanes, so a released permit is immediately admissible elsewhere.
+fn two_lanes() -> CoordinatorConfig {
+    CoordinatorConfig {
+        workers: 2,
+        draft_cadence_samples: 160,
+        ..batched(4)
+    }
+}
+
+fn draft_transcripts() -> Vec<(usize, Vec<TokenId>)> {
+    vec![(160, vec![101, 102, 103, 104, 105, 106, MOCK_EOS_TOKEN])]
+}
+
+/// Drain the events already queued for `s` without waiting.
+fn queued_events(s: &StreamSession<Tracked>) -> Vec<ServerEvent> {
+    std::iter::from_fn(|| s.try_recv_event()).collect()
+}
+
+/// A worker panics while `s` owns an admitted draft and has a commit queued
+/// behind it. `panic_gate` parks the worker just before the panic. The probe
+/// parks the worker again when it drops the session during unwinding, which
+/// is before the row's permit is released: by then the stream must already be
+/// failed and its queued commit removed, so the second lane cannot admit it.
+fn panic_with_queued_commit(c: &Coord, probe: &Probe, mock: &MockBackend, panic_gate: &Gate) {
+    let s = start(c);
+    s.send(&audio(0, 160)).unwrap();
+    panic_gate.wait_entered();
+    s.send(&commit(1)).unwrap();
+    let st = c.stats();
+    assert_eq!((st.pending_commits, st.active_drafts), (1, 1));
+    let unwind_gate = Probe::arm(&probe.unwind_drop);
+    panic_gate.release();
+
+    unwind_gate.wait_entered();
+    let st = c.stats();
+    assert_eq!(
+        (st.pending_commits, st.active_commits),
+        (0, 0),
+        "queued commit survived the panic"
+    );
+    assert_eq!(st.active_drafts, 1, "permit released before the failure");
+    match queued_events(&s).last() {
+        Some(ServerEvent::Error(e)) => assert_eq!(e.code, ErrorCode::Internal),
+        other => panic!("stream not failed before permit release: {other:?}"),
+    }
+    let calls = |m: &devl_core::mock::MockMetrics| {
+        (
+            m.encode_calls.load(Ordering::SeqCst),
+            m.verify_calls.load(Ordering::SeqCst),
+            m.decode_step_calls.load(Ordering::SeqCst),
+        )
+    };
+    let before = calls(mock.metrics());
+    unwind_gate.release();
+
+    wait_for(c, "released slot", |st| {
+        st.open_streams == 0 && st.active_drafts == 0
+    });
+    assert!(s.try_recv_event().is_none(), "event after the failure");
+    assert_eq!(calls(mock.metrics()), before, "model call after the panic");
+    drop(s);
+
+    // Both lanes still serve new streams.
+    let b = start(c);
+    b.send(&audio(0, 2_400)).unwrap();
+    b.send(&commit(1)).unwrap();
+    assert_eq!(
+        final_of(&until_terminal(&b)),
+        (2_400, reference(&[], 2_400))
+    );
+}
+
+#[test]
+fn panic_in_a_model_call_fails_the_stream_before_its_permit_is_released() {
+    let (parker, panic_gate) = parker();
+    let parker = Mutex::new(Some(parker));
+    let mock = MockBackend::with_transcripts(draft_transcripts())
+        .with_batch_limit(4)
+        .with_step_hook(move |_| {
+            let p = parker.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(p) = p {
+                p.park();
+                panic!("injected backend panic");
+            }
+        });
+    let (c, live, probe) = probed(mock.clone(), text, two_lanes());
+    panic_with_queued_commit(&c, &probe, &mock, &panic_gate);
+    assert_clean(&c, &live);
+}
+
+#[test]
+fn panic_while_encoding_at_admission_fails_the_stream_before_its_permit_is_released() {
+    let mock = MockBackend::with_transcripts(draft_transcripts()).with_batch_limit(4);
+    let (c, live, probe) = probed(mock.clone(), text, two_lanes());
+    let panic_gate = Probe::arm(&probe.encode_panic);
+    panic_with_queued_commit(&c, &probe, &mock, &panic_gate);
+    assert_clean(&c, &live);
+}
+
+#[test]
+fn commit_accepted_during_retirement_stops_the_next_dispatch() {
+    let transcripts = vec![
+        (100, vec![7, 8, MOCK_EOS_TOKEN]),
+        (160, vec![101, 102, 103, 104, 105, 106, MOCK_EOS_TOKEN]),
+    ];
+    // Records every detokenized sequence. The first call (the first retired
+    // draft's partial) parks.
+    let (parker, detok_gate) = parker();
+    let parker = Mutex::new(Some(parker));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let detokenizer = {
+        let seen = Arc::clone(&seen);
+        move |tokens: &[TokenId]| {
+            seen.lock().unwrap().push(tokens.to_vec());
+            let p = parker.lock().unwrap().take();
+            if let Some(p) = p {
+                p.park();
+            }
+            text(tokens)
+        }
+    };
+    let mock = MockBackend::with_transcripts(transcripts.clone()).with_batch_limit(4);
+    let (c, live, _) = probed(
+        mock.clone(),
+        detokenizer,
+        CoordinatorConfig {
+            draft_cadence_samples: 100,
+            scheduler: SchedulerConfig {
+                max_concurrent_drafts: 2,
+            },
+            batching: BatchingConfig {
+                max_batch_size: 4,
+                draft_wait: WAIT,
+            },
+            ..batched(4)
+        },
+    );
+    let a = start(&c);
+    let b = start(&c);
+    a.send(&audio(0, 100)).unwrap();
+    b.send(&audio(0, 160)).unwrap();
+    // One verify and two decode calls later `a` reaches EOS and retires at the
+    // boundary, while `b` has three tokens and remains decodable.
+    detok_gate.wait_entered();
+    let decoded = mock.metrics().decode_step_calls.load(Ordering::SeqCst);
+    assert_eq!(decoded, 4);
+    b.send(&commit(1)).unwrap();
+    detok_gate.release();
+
+    assert_eq!(
+        final_of(&until_terminal(&b)),
+        (160, reference(&transcripts, 160))
+    );
+    // `b` retired at the same boundary without another decode call: the
+    // commit was accepted before dispatch. Its preempted draft is detokenized
+    // but not published, since the stream is committing.
+    assert_eq!(
+        seen.lock().unwrap()[..2],
+        [vec![7, 8, MOCK_EOS_TOKEN], vec![101, 102, 103]]
+    );
+    let mut events = vec![next(&a)];
+    while !matches!(events.last(), Some(ServerEvent::Partial { .. })) {
+        events.push(next(&a));
+    }
+    assert_eq!(partials(&events), [(100, "7 8 0".into())]);
+    drop((a, b));
+    wait_for(&c, "released slots", |s| s.open_streams == 0);
     assert_clean(&c, &live);
 }
 

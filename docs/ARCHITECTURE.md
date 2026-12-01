@@ -1144,9 +1144,12 @@ Actual call duration depends on model, shape, and hardware.
 
 The server coordinator implements these rules with one lane per worker. A
 lane takes one admitted batch of one priority, owns those sessions for their
-passes, and decides each call from one `BatchScheduler::job_statuses` snapshot
-of its rows taken under the scheduler lock. A commit accepted after that
-snapshot requests a yield at the next boundary. Differences from the target: an admitted commit batch runs to
+passes, and retires rows at each boundary from one `BatchScheduler::job_statuses`
+snapshot. Retirement can publish events and run the detokenizer, so the lane
+reads the statuses of the selected rows again immediately before the call and
+returns to the boundary if any changed. That second read is the dispatch
+decision: a commit or cancellation accepted before it prevents the call, and
+one accepted after it takes effect at the next boundary. Differences from the target: an admitted commit batch runs to
 completion, and commits accepted during it are not merged into it; they wait
 for another worker or for the batch to finish. Draft encoding runs per row
 before the first verification call, with a status check before each row.
