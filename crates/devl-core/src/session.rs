@@ -1,9 +1,12 @@
 //! DEVL session state machine, incremental audio buffering, draft verification,
 //! KV-cache rollback, and resumed greedy decoding.
 
+mod batch;
+
+pub use batch::BatchError;
 use thiserror::Error;
 
-use crate::backend::{DevlBackend, TokenId};
+use crate::backend::{DevlBackend, TokenId, VerifyOutput};
 
 /// Lifecycle state of a [`DevlSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,13 +142,23 @@ pub struct CommitResult {
 }
 
 /// Internal result of the shared verify-rollback-continue loop.
-struct DecodeLoopOutput {
+struct DecodeProgress {
     tokens: Vec<TokenId>,
     accepted_prefix_len: usize,
     draft_len: usize,
     decode_steps: usize,
-    reached_eos: bool,
-    preempted: bool,
+}
+
+impl DecodeProgress {
+    fn next_seed<B: DevlBackend>(&self, backend: &B, max_tokens: usize) -> Option<TokenId> {
+        let seed = *self.tokens.last().expect("verified prefix is non-empty");
+        (self.tokens.len() < max_tokens && !backend.is_eos_token(seed)).then_some(seed)
+    }
+
+    fn advance(&mut self, token: TokenId) {
+        self.tokens.push(token);
+        self.decode_steps += 1;
+    }
 }
 
 /// Single-utterance DEVL streaming session.
@@ -250,42 +263,54 @@ impl<B: DevlBackend> DevlSession<B> {
     where
         F: FnMut() -> bool,
     {
+        self.check_pass_state("run_draft")?;
+        let encoding = self.encode()?;
+        let (progress, preempted) = self.verify_and_continue(&encoding, should_preempt)?;
+        let result = self.finish_draft(encoding, progress, preempted);
+        Ok(if preempted {
+            DraftOutcome::Preempted(result)
+        } else {
+            DraftOutcome::Completed(result)
+        })
+    }
+
+    fn check_pass_state(&self, action: &'static str) -> Result<(), DevlError<B::Error>> {
         match self.state {
-            SessionState::Idle | SessionState::Drafting => {}
-            state => {
-                return Err(DevlError::InvalidState {
-                    action: "run_draft",
-                    state,
-                });
-            }
+            SessionState::Idle | SessionState::Drafting => Ok(()),
+            state => Err(DevlError::InvalidState { action, state }),
         }
+    }
 
-        let encoding = self
+    fn encode(&self) -> Result<B::AudioEncoding, DevlError<B::Error>> {
+        Ok(self
             .backend
-            .encode_audio(&self.audio_buffer, self.last_encoding.as_ref())?;
-        let prior_draft = self.latest_draft.as_deref().unwrap_or(&[]);
-        let loop_out = self.verify_and_continue(&encoding, prior_draft, should_preempt)?;
+            .encode_audio(&self.audio_buffer, self.last_encoding.as_ref())?)
+    }
 
+    fn finish_draft(
+        &mut self,
+        encoding: B::AudioEncoding,
+        loop_out: DecodeProgress,
+        preempted: bool,
+    ) -> DraftResult {
         let audio_samples = self.audio_buffer.len();
         self.last_encoding = Some(encoding);
         self.latest_draft = Some(loop_out.tokens.clone());
         self.draft_audio_len = audio_samples;
-        self.draft_reached_eos = loop_out.reached_eos && !loop_out.preempted;
+        self.draft_reached_eos = !preempted
+            && loop_out
+                .tokens
+                .last()
+                .is_some_and(|&t| self.backend.is_eos_token(t));
         self.state = SessionState::Drafting;
 
-        let result = DraftResult {
+        DraftResult {
             tokens: loop_out.tokens,
             accepted_prefix_len: loop_out.accepted_prefix_len,
             prior_draft_len: loop_out.draft_len,
             decode_steps: loop_out.decode_steps,
             audio_samples,
             reached_eos: self.draft_reached_eos,
-        };
-
-        if loop_out.preempted {
-            Ok(DraftOutcome::Preempted(result))
-        } else {
-            Ok(DraftOutcome::Completed(result))
         }
     }
 
@@ -294,16 +319,26 @@ impl<B: DevlBackend> DevlSession<B> {
     /// Transitions `Idle | Drafting -> Committing -> Finalized` on success, or
     /// `Committing -> Failed` on any backend or protocol error.
     pub fn commit(&mut self) -> Result<&CommitResult, DevlError<B::Error>> {
-        match self.state {
-            SessionState::Idle | SessionState::Drafting => {}
-            state => {
-                return Err(DevlError::InvalidState {
-                    action: "commit",
-                    state,
-                });
+        if !self.begin_commit()? {
+            let outcome = (|| {
+                let encoding = self.encode()?;
+                let (progress, _) = self.verify_and_continue(&encoding, || false)?;
+                Ok((encoding, progress))
+            })();
+            match outcome {
+                Ok((encoding, progress)) => self.finish_commit(encoding, progress),
+                Err(error) => {
+                    self.state = SessionState::Failed;
+                    return Err(error);
+                }
             }
         }
+        Ok(self.final_result.as_ref().expect("completed commit"))
+    }
 
+    // Returns true when the checkpoint was promoted without inference.
+    fn begin_commit(&mut self) -> Result<bool, DevlError<B::Error>> {
+        self.check_pass_state("commit")?;
         self.state = SessionState::Committing;
 
         // Direct checkpoint promotion (Algorithm 1, line 19): safe because
@@ -324,36 +359,21 @@ impl<B: DevlBackend> DevlSession<B> {
                 tokens,
             });
             self.state = SessionState::Finalized;
-            return Ok(self.final_result.as_ref().expect("just set"));
+            return Ok(true);
         }
+        Ok(false)
+    }
 
-        let commit_outcome = (|| -> Result<CommitResult, DevlError<B::Error>> {
-            let encoding = self
-                .backend
-                .encode_audio(&self.audio_buffer, self.last_encoding.as_ref())?;
-            let draft = self.latest_draft.as_deref().unwrap_or(&[]);
-            let loop_out = self.verify_and_continue(&encoding, draft, || false)?;
-            self.last_encoding = Some(encoding);
-            Ok(CommitResult {
-                tokens: loop_out.tokens,
-                accepted_prefix_len: loop_out.accepted_prefix_len,
-                draft_len: loop_out.draft_len,
-                decode_steps: loop_out.decode_steps,
-                was_promoted: false,
-            })
-        })();
-
-        match commit_outcome {
-            Ok(result) => {
-                self.final_result = Some(result);
-                self.state = SessionState::Finalized;
-                Ok(self.final_result.as_ref().expect("just set"))
-            }
-            Err(err) => {
-                self.state = SessionState::Failed;
-                Err(err)
-            }
-        }
+    fn finish_commit(&mut self, encoding: B::AudioEncoding, progress: DecodeProgress) {
+        self.last_encoding = Some(encoding);
+        self.final_result = Some(CommitResult {
+            tokens: progress.tokens,
+            accepted_prefix_len: progress.accepted_prefix_len,
+            draft_len: progress.draft_len,
+            decode_steps: progress.decode_steps,
+            was_promoted: false,
+        });
+        self.state = SessionState::Finalized;
     }
 
     /// Reset the session to [`SessionState::Idle`], clearing all buffered audio,
@@ -383,23 +403,42 @@ impl<B: DevlBackend> DevlSession<B> {
         }
     }
 
-    /// Core Algorithm 1 verify -> longest matching prefix -> KV rollback -> greedy resume.
+    fn capped_draft(&self) -> &[TokenId] {
+        let draft = self.latest_draft.as_deref().unwrap_or(&[]);
+        &draft[..draft.len().min(self.config.max_tokens)]
+    }
+
     fn verify_and_continue<F>(
         &self,
         encoding: &B::AudioEncoding,
-        draft: &[TokenId],
         mut should_preempt: F,
-    ) -> Result<DecodeLoopOutput, DevlError<B::Error>>
+    ) -> Result<(DecodeProgress, bool), DevlError<B::Error>>
     where
         F: FnMut() -> bool,
     {
-        let is_eos = |token: TokenId| self.backend.is_eos_token(token);
-        let capped_draft = &draft[..draft.len().min(self.config.max_tokens)];
-        let k = capped_draft.len();
-
         let mut kv = self.backend.new_kv_cache()?;
-        let verify = self.backend.verify_draft(encoding, &mut kv, capped_draft)?;
+        let verify = self
+            .backend
+            .verify_draft(encoding, &mut kv, self.capped_draft())?;
+        let mut progress = self.apply_verification(&mut kv, verify)?;
+        while let Some(seed) = progress.next_seed(&self.backend, self.config.max_tokens) {
+            if should_preempt() {
+                return Ok((progress, true));
+            }
+            let step = self.backend.decode_step(encoding, &mut kv, seed)?;
+            progress.advance(step.token);
+        }
+        Ok((progress, false))
+    }
 
+    fn apply_verification(
+        &self,
+        kv: &mut B::KvCache,
+        verify: VerifyOutput,
+    ) -> Result<DecodeProgress, DevlError<B::Error>> {
+        let is_eos = |token| self.backend.is_eos_token(token);
+        let capped_draft = self.capped_draft();
+        let k = capped_draft.len();
         let expected = k.max(1);
         if verify.argmax_tokens.len() != expected {
             return Err(DevlError::InvalidVerifyOutput {
@@ -421,7 +460,7 @@ impl<B: DevlBackend> DevlSession<B> {
             }
         }
 
-        let mut tokens = if accepted_eos || (k > 0 && accepted_prefix_len == k) {
+        let tokens = if accepted_eos || (k > 0 && accepted_prefix_len == k) {
             capped_draft[..accepted_prefix_len].to_vec()
         } else {
             let mut prefix = Vec::with_capacity(accepted_prefix_len + 1);
@@ -432,31 +471,12 @@ impl<B: DevlBackend> DevlSession<B> {
 
         // Truncate KV after `tokens[..tokens.len() - 1]` so `tokens.last()` serves
         // uniformly as the decode seed (Algorithm 1, line 7).
-        self.backend.rollback_kv(&mut kv, tokens.len() - 1)?;
-
-        let mut decode_steps = 0usize;
-        let mut preempted = false;
-
-        while !tokens.last().is_some_and(|&t| is_eos(t)) && tokens.len() < self.config.max_tokens {
-            if should_preempt() {
-                preempted = true;
-                break;
-            }
-            let seed = *tokens.last().expect("verified prefix is non-empty");
-            let step = self.backend.decode_step(encoding, &mut kv, seed)?;
-            tokens.push(step.token);
-            decode_steps += 1;
-        }
-
-        let reached_eos = tokens.last().is_some_and(|&t| is_eos(t));
-
-        Ok(DecodeLoopOutput {
+        self.backend.rollback_kv(kv, tokens.len() - 1)?;
+        Ok(DecodeProgress {
             tokens,
             accepted_prefix_len,
             draft_len: k,
-            decode_steps,
-            reached_eos,
-            preempted,
+            decode_steps: 0,
         })
     }
 }
