@@ -67,6 +67,44 @@
 //!   differ from upstream at a near-tie.
 //! - The speaker-activity threshold is a discontinuity; [`NemotronAudioEncoding::min_threshold_distance`]
 //!   reports how close the clip came to it.
+//!
+//! # Example
+//!
+//! Load the pinned checkpoint and drive one [`devl_core::DevlSession`] over a clip. Only the
+//! CUDA BF16 configuration has been compared with the upstream reference (Section 8.14). The
+//! backend returns token ids; this crate has no Nemotron detokenizer.
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! use candle_core::{DType, Device};
+//! use devl_candle::nemotron_transcribe::{NemotronBackendConfig, NemotronTranscribeBackend};
+//! use devl_core::{DevlSession, SessionConfig};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! // 16 kHz mono samples in [-1, 1], at most 639999 samples.
+//! let pcm: Vec<f32> = vec![0.0; 3 * 16_000];
+//! let device = Device::new_cuda(0)?;
+//! let backend = NemotronTranscribeBackend::load(
+//!     Path::new("/path/to/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B"),
+//!     DType::BF16,
+//!     &device,
+//!     NemotronBackendConfig::default(),
+//! )?;
+//! let config = SessionConfig {
+//!     max_tokens: 512,
+//!     enable_checkpoint_promotion: false,
+//! };
+//! let mut session = DevlSession::new(&backend, config)?;
+//! let (head, tail) = pcm.split_at(2 * 16_000);
+//! session.push_audio(head)?;
+//! let _draft = session.run_draft()?;
+//! session.push_audio(tail)?;
+//! let result = session.commit()?;
+//! println!("{:?}", result.tokens);
+//! # Ok(())
+//! # }
+//! ```
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
