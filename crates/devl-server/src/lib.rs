@@ -9,6 +9,7 @@
 //! adapter over the coordinator, with JSON control messages in [`wire`].
 //! The [`http`] module is an HTTP/1.1 adapter over the same coordinator.
 //! The [`endpoint`] module defines optional per-stream VAD and endpointing hooks.
+//! The [`observer`] module defines optional lifecycle and timing observation.
 //! Backends are selected by the `devl-server` binary, not by this library.
 //!
 //! Protocol logic (verification, rollback, commit-over-draft scheduling)
@@ -31,13 +32,14 @@ pub mod frame;
 pub mod http;
 pub mod limits;
 pub mod message;
+pub mod observer;
 pub mod state;
 pub mod wire;
 pub mod ws;
 
 pub use coordinator::{
-    BatchingConfig, Coordinator, CoordinatorConfig, CoordinatorError, CoordinatorStats,
-    Detokenizer, StreamSession,
+    BatchingConfig, Coordinator, CoordinatorConfig, CoordinatorError, CoordinatorHooks,
+    CoordinatorStats, Detokenizer, StreamSession,
 };
 pub use devl_core::StreamId;
 pub use endpoint::{
@@ -51,6 +53,9 @@ pub use limits::StreamLimits;
 pub use message::{
     AudioFormat, AudioFrame, ClientMessage, PROTOCOL_VERSION, ProtocolVersion, SampleEncoding,
     ServerEvent,
+};
+pub use observer::{
+    CoordinatorObserver, EndReason, EventKind, JobKind, JobOutcome, JobRef, ObserverEvent,
 };
 pub use state::{Accepted, StreamContract, StreamPhase};
 pub use ws::{WsConfig, WsServer};

@@ -66,6 +66,13 @@
 //! admitted pass with the core stage API (`DevlSession::begin_draft_pass`,
 //! `run_pass_step`), one model call per dispatch. See [`BatchingConfig`].
 //!
+//! # Observation
+//!
+//! [`CoordinatorHooks::observer`] installs an optional
+//! [`crate::observer::CoordinatorObserver`] that receives per-stream lifecycle
+//! and per-job timing events for both execution paths. None is installed by
+//! default. See [`crate::observer`].
+//!
 //! # Limits
 //!
 //! `DevlSession::commit` has no preemption hook. A commit already running when
@@ -81,7 +88,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use devl_core::{
     BatchScheduler, BatchSchedulerConfig, BatchSubmitError, DevlBackend, DevlSession, JobPriority,
@@ -94,6 +101,9 @@ use crate::error::{ErrorCode, StreamError};
 use crate::events::EventQueue;
 use crate::limits::StreamLimits;
 use crate::message::{ClientMessage, PROTOCOL_VERSION, ServerEvent};
+use crate::observer::{
+    CoordinatorObserver, EndReason, JobClock, JobKind, JobOutcome, JobRef, StreamObserver,
+};
 use crate::state::{Accepted, StreamContract, StreamPhase};
 
 /// Converts verified token ids to transcript text. Supplied by the backend side.
@@ -165,6 +175,47 @@ impl Default for CoordinatorConfig {
             max_streams: 64,
             batching: BatchingConfig::default(),
         }
+    }
+}
+
+/// Optional per-coordinator hooks for [`Coordinator::with_hooks`].
+///
+/// `CoordinatorHooks::default()` installs nothing and is equivalent to
+/// [`Coordinator::new`].
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct CoordinatorHooks {
+    /// Per-stream endpointing policy factory. See [`crate::endpoint`].
+    pub endpointing: Option<EndpointPolicyFactory>,
+    /// Lifecycle and timing observer. See [`crate::observer`].
+    pub observer: Option<Arc<dyn CoordinatorObserver>>,
+}
+
+impl CoordinatorHooks {
+    /// No hooks.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Install a per-stream endpointing policy factory.
+    pub fn endpointing(mut self, factory: EndpointPolicyFactory) -> Self {
+        self.endpointing = Some(factory);
+        self
+    }
+
+    /// Install a lifecycle and timing observer.
+    pub fn observer(mut self, observer: Arc<dyn CoordinatorObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+}
+
+impl std::fmt::Debug for CoordinatorHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoordinatorHooks")
+            .field("endpointing", &self.endpointing.is_some())
+            .field("observer", &self.observer.is_some())
+            .finish()
     }
 }
 
@@ -278,8 +329,18 @@ fn internal(msg: impl Into<String>) -> StreamError {
 }
 
 trait StreamControl: Send + Sync {
-    /// Fail the stream (unless already terminal) and release its resources.
-    fn abort(&self, err: StreamError);
+    /// Fail the stream with `internal` for shutdown (unless already terminal),
+    /// release its resources, and deliver its observer events.
+    fn shut_down(&self);
+}
+
+/// A queued scheduler job: the stream and, when observed, its submission time.
+struct Queued<B: DevlBackend + Clone + Send + Sync + 'static>
+where
+    B::AudioEncoding: Send,
+{
+    stream: Arc<StreamShared<B>>,
+    submitted: Option<Instant>,
 }
 
 struct Registry {
@@ -294,9 +355,10 @@ where
     config: CoordinatorConfig,
     backend: B,
     detokenizer: Detokenizer,
-    scheduler: Jobs<Arc<StreamShared<B>>>,
+    scheduler: Jobs<Queued<B>>,
     registry: Mutex<Registry>,
     endpointing: Option<EndpointPolicyFactory>,
+    observer: Option<Arc<dyn CoordinatorObserver>>,
     next_stream_id: AtomicU64,
 }
 
@@ -319,7 +381,7 @@ where
         detokenizer: impl Fn(&[TokenId]) -> String + Send + Sync + 'static,
         config: CoordinatorConfig,
     ) -> Result<Self, CoordinatorError> {
-        Self::build(backend, detokenizer, config, None)
+        Self::with_hooks(backend, detokenizer, config, CoordinatorHooks::default())
     }
 
     /// Like [`Coordinator::new`], with a server-side endpointing policy per
@@ -330,15 +392,26 @@ where
         config: CoordinatorConfig,
         endpointing: EndpointPolicyFactory,
     ) -> Result<Self, CoordinatorError> {
-        Self::build(backend, detokenizer, config, Some(endpointing))
+        Self::with_hooks(
+            backend,
+            detokenizer,
+            config,
+            CoordinatorHooks::new().endpointing(endpointing),
+        )
     }
 
-    fn build(
+    /// Like [`Coordinator::new`], with optional endpointing and observer
+    /// hooks. Default hooks behave exactly like [`Coordinator::new`].
+    pub fn with_hooks(
         backend: B,
         detokenizer: impl Fn(&[TokenId]) -> String + Send + Sync + 'static,
         config: CoordinatorConfig,
-        endpointing: Option<EndpointPolicyFactory>,
+        hooks: CoordinatorHooks,
     ) -> Result<Self, CoordinatorError> {
+        let CoordinatorHooks {
+            endpointing,
+            observer,
+        } = hooks;
         if config.workers == 0 {
             return Err(CoordinatorError::InvalidConfig(
                 "workers must be at least 1".into(),
@@ -373,6 +446,7 @@ where
                 shutting_down: false,
             }),
             endpointing,
+            observer,
             next_stream_id: AtomicU64::new(1),
         });
 
@@ -426,9 +500,15 @@ where
             }),
             session: Mutex::new(Slot::Ready(session)),
             events: EventQueue::new(),
+            observer: shared
+                .observer
+                .as_ref()
+                .map(|o| StreamObserver::open(Arc::clone(o), id)),
         });
         let weak = Arc::downgrade(&stream) as Weak<dyn StreamControl>;
         registry.streams.insert(id, weak);
+        drop(registry);
+        stream.flush_observer();
         Ok(StreamSession { stream })
     }
 
@@ -478,7 +558,7 @@ where
                 .collect()
         };
         for stream in open {
-            stream.abort(internal("server shutting down"));
+            stream.shut_down();
         }
         self.shared.scheduler.shutdown();
         let handles = std::mem::take(&mut *plock(&self.workers));
@@ -498,7 +578,7 @@ where
 }
 
 fn worker_loop<B: DevlBackend + Clone + Send + Sync + 'static>(
-    scheduler: &PriorityScheduler<Arc<StreamShared<B>>>,
+    scheduler: &PriorityScheduler<Queued<B>>,
 ) where
     B::AudioEncoding: Send,
 {
@@ -506,15 +586,62 @@ fn worker_loop<B: DevlBackend + Clone + Send + Sync + 'static>(
         let priority = job.priority();
         let seq = job.seq();
         // `_permit` is released at the end of this iteration on every path.
-        let (stream, _permit) = job.into_parts();
+        let (Queued { stream, submitted }, _permit) = job.into_parts();
         let ran = catch_unwind(AssertUnwindSafe(|| match priority {
-            JobPriority::Commit => stream.run_commit(),
-            JobPriority::Draft => stream.run_draft(seq, scheduler),
+            JobPriority::Commit => stream.run_commit(seq, submitted),
+            JobPriority::Draft => stream.run_draft(seq, submitted, scheduler),
         }));
         if ran.is_err() {
             stream.fail(internal("inference worker panicked"));
         }
         stream.release_session(true);
+        stream.flush_observer();
+    }
+}
+
+/// Records `JobFinished` for a started job. Dropped without
+/// [`JobGuard::finish`] (unwinding, or an early return) it records
+/// [`JobOutcome::Panicked`] or [`JobOutcome::Cancelled`]. Declared after the
+/// session guard or loan so it records before the session can be released.
+struct JobGuard<'a> {
+    observer: Option<&'a StreamObserver>,
+    clock: Option<JobClock>,
+}
+
+impl<'a> JobGuard<'a> {
+    /// Record `JobStarted`. A no-op without an observer.
+    fn start(
+        observer: Option<&'a StreamObserver>,
+        job: JobRef,
+        submitted: Option<Instant>,
+        batch_jobs: usize,
+    ) -> Self {
+        let clock = observer.map(|o| o.job_started(job, submitted, batch_jobs));
+        Self { observer, clock }
+    }
+
+    fn finish(&mut self, outcome: JobOutcome) {
+        if let (Some(observer), Some(clock)) = (self.observer, self.clock.take()) {
+            observer.job_finished(clock, outcome);
+        }
+    }
+}
+
+impl Drop for JobGuard<'_> {
+    fn drop(&mut self) {
+        let outcome = if std::thread::panicking() {
+            JobOutcome::Panicked
+        } else {
+            JobOutcome::Cancelled
+        };
+        self.finish(outcome);
+    }
+}
+
+fn job_kind(priority: JobPriority) -> JobKind {
+    match priority {
+        JobPriority::Draft => JobKind::Draft,
+        JobPriority::Commit => JobKind::Commit,
     }
 }
 
@@ -556,15 +683,25 @@ where
     state: Mutex<StreamState>,
     session: Mutex<Slot<DevlSession<B>>>,
     events: EventQueue,
+    /// Per-stream observer outbox; `None` without an observer.
+    observer: Option<StreamObserver>,
 }
 
 impl<B: DevlBackend + Clone + Send + Sync + 'static> StreamControl for StreamShared<B>
 where
     B::AudioEncoding: Send,
 {
-    fn abort(&self, err: StreamError) {
-        self.fail(err);
+    fn shut_down(&self) {
+        {
+            let mut st = plock(&self.state);
+            self.fail_locked_as(
+                &mut st,
+                internal("server shutting down"),
+                EndReason::Shutdown,
+            );
+        }
         self.release_session(false);
+        self.flush_observer();
     }
 }
 
@@ -614,20 +751,20 @@ where
                 // The contract arbitrates: an automatic end of turn commits only
                 // from `Streaming`, the same transition a client `Commit` makes.
                 if decision == EndpointDecision::EndTurn && st.contract.begin_auto_commit() {
-                    self.start_commit_locked(&mut st);
+                    self.start_commit_locked(&mut st, true);
                 } else if (st.samples_since_draft >= self.ctx.config.draft_cadence_samples
                     || decision == EndpointDecision::Checkpoint)
                     && !st.committing
                     && !st.done
                 {
                     st.samples_since_draft = 0;
-                    self.ctx.scheduler.submit_draft(self.id, Arc::clone(self));
+                    self.ctx.scheduler.submit_draft(self.id, self.queued());
                 }
                 drop(st);
                 self.pump(false);
             }
             Accepted::Commit => {
-                self.start_commit_locked(&mut st);
+                self.start_commit_locked(&mut st, false);
                 if st.done {
                     drop(st);
                     self.release_session(false);
@@ -635,12 +772,12 @@ where
             }
             Accepted::Cancel => {
                 self.emit_locked(&mut st, ServerEvent::Cancelled);
-                self.finish_locked(&mut st);
+                self.finish_locked(&mut st, EndReason::Cancelled);
                 drop(st);
                 self.release_session(false);
             }
             Accepted::Close => {
-                self.finish_locked(&mut st);
+                self.finish_locked(&mut st, EndReason::Closed);
                 drop(st);
                 self.release_session(false);
             }
@@ -651,10 +788,13 @@ where
 
     /// Submit the final. Shared by manual and automatic commit; the contract
     /// has already made the phase transition, so this runs once per stream.
-    fn start_commit_locked(self: &Arc<Self>, st: &mut StreamState) {
+    fn start_commit_locked(self: &Arc<Self>, st: &mut StreamState, automatic: bool) {
         if !st.done {
             st.committing = true;
-            if let Err(reason) = self.ctx.scheduler.submit_commit(self.id, Arc::clone(self)) {
+            if let Some(o) = &self.observer {
+                o.commit_accepted(automatic);
+            }
+            if let Err(reason) = self.ctx.scheduler.submit_commit(self.id, self.queued()) {
                 self.fail_locked(st, internal(reason));
             }
         }
@@ -675,14 +815,40 @@ where
         }
     }
 
+    /// A scheduler payload for this stream, stamped when observed.
+    fn queued(self: &Arc<Self>) -> Queued<B> {
+        Queued {
+            stream: Arc::clone(self),
+            submitted: self.observer.as_ref().map(|_| Instant::now()),
+        }
+    }
+
+    /// Deliver queued observer events. Call with no lock held.
+    fn flush_observer(&self) {
+        if let Some(o) = &self.observer {
+            o.flush();
+        }
+    }
+
     fn fail_locked(&self, st: &mut StreamState, err: StreamError) {
+        let reason = EndReason::Failed(err.code);
+        self.fail_locked_as(st, err, reason);
+    }
+
+    fn fail_locked_as(&self, st: &mut StreamState, err: StreamError, reason: EndReason) {
         if !st.done && st.contract.emit(&ServerEvent::Error(err.clone())).is_ok() {
             self.events.push(ServerEvent::Error(err));
         }
-        self.finish_locked(st);
+        self.finish_locked(st, reason);
     }
 
-    fn finish_locked(&self, st: &mut StreamState) {
+    /// Mark the stream terminal. `reason` is reported only for the first call.
+    fn finish_locked(&self, st: &mut StreamState, reason: EndReason) {
+        if !st.done
+            && let Some(o) = &self.observer
+        {
+            o.ended(reason);
+        }
         st.done = true;
         st.policy = None;
         st.pending = Vec::new();
@@ -698,9 +864,10 @@ where
     fn disconnect(&self) {
         {
             let mut st = plock(&self.state);
-            self.finish_locked(&mut st);
+            self.finish_locked(&mut st, EndReason::Disconnected);
         }
         self.release_session(false);
+        self.flush_observer();
     }
 
     /// Retire an ended stream: remove its queued jobs, drop its session, and
@@ -739,8 +906,12 @@ where
             }
             let released = std::mem::replace(&mut *guard, Slot::Released);
             drop(guard);
+            let first = matches!(released, Slot::Ready(_));
             drop(released);
             plock(&self.ctx.registry).streams.remove(&self.id);
+            if first && let Some(o) = &self.observer {
+                o.released();
+            }
         }
     }
 
@@ -801,7 +972,12 @@ where
         }
     }
 
-    fn run_draft(&self, seq: u64, scheduler: &PriorityScheduler<Arc<Self>>) {
+    fn run_draft(
+        &self,
+        seq: u64,
+        submitted: Option<Instant>,
+        scheduler: &PriorityScheduler<Queued<B>>,
+    ) {
         {
             let st = plock(&self.state);
             if st.done || st.committing {
@@ -814,18 +990,32 @@ where
                 return;
             };
             self.drain_into(session);
-            if self.closed.load(Ordering::Acquire) || plock(&self.state).committing {
-                return;
-            }
+            let job = JobRef {
+                kind: JobKind::Draft,
+                seq,
+            };
+            // Checked and recorded under the state lock, so a job never
+            // starts after `StreamEnded`.
+            let mut record = {
+                let st = plock(&self.state);
+                if st.done || st.committing {
+                    return;
+                }
+                JobGuard::start(self.observer.as_ref(), job, submitted, 1)
+            };
             // Backend errors in a draft are non-fatal and leave the session
             // intact; the commit pass re-runs the work and surfaces any
             // persistent failure.
-            session
-                .run_draft_cancellable(|| {
-                    self.closed.load(Ordering::Acquire)
-                        || scheduler.should_preempt_draft(self.id, seq)
-                })
-                .ok()
+            let result = session.run_draft_cancellable(|| {
+                self.closed.load(Ordering::Acquire) || scheduler.should_preempt_draft(self.id, seq)
+            });
+            record.finish(match &result {
+                _ if self.closed.load(Ordering::Acquire) => JobOutcome::Cancelled,
+                Err(_) => JobOutcome::Failed,
+                Ok(o) if o.is_preempted() => JobOutcome::Preempted,
+                Ok(_) => JobOutcome::Completed,
+            });
+            result.ok()
         };
         if let Some(outcome) = outcome {
             let result = outcome.result();
@@ -855,13 +1045,16 @@ where
             text: text.clone(),
         };
         if self.emit_locked(&mut st, ev) {
+            if let Some(o) = &self.observer {
+                o.partial_queued(revision, audio_samples);
+            }
             st.next_revision += 1;
             st.last_partial_samples = audio_samples;
             st.last_partial_text = Some(text);
         }
     }
 
-    fn run_commit(&self) {
+    fn run_commit(&self, seq: u64, submitted: Option<Instant>) {
         let result = {
             let mut guard = plock(&self.session);
             let Slot::Ready(session) = &mut *guard else {
@@ -871,14 +1064,28 @@ where
                 return;
             }
             self.drain_into(session);
-            if self.closed.load(Ordering::Acquire) {
-                return;
-            }
+            let job = JobRef {
+                kind: JobKind::Commit,
+                seq,
+            };
+            let mut record = {
+                let st = plock(&self.state);
+                if st.done {
+                    return;
+                }
+                JobGuard::start(self.observer.as_ref(), job, submitted, 1)
+            };
             let samples = session.audio_buffer().len() as u64;
-            session
+            let result = session
                 .commit()
                 .map(|r| (r.tokens.clone(), samples))
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string());
+            record.finish(match &result {
+                _ if self.closed.load(Ordering::Acquire) => JobOutcome::Cancelled,
+                Err(_) => JobOutcome::Failed,
+                Ok(_) => JobOutcome::Completed,
+            });
+            result
         };
         self.publish_final(result);
     }
@@ -897,7 +1104,7 @@ where
                     text: (self.ctx.detokenizer)(&tokens),
                 };
                 if self.emit_locked(&mut st, ev) {
-                    self.finish_locked(&mut st);
+                    self.finish_locked(&mut st, EndReason::Final);
                 }
             }
             Err(msg) => self.fail_locked(&mut st, internal(msg)),
@@ -941,7 +1148,9 @@ where
     /// event has been queued and the stream is terminal. Late cancels and
     /// in-flight messages after a cancel return `Ok`.
     pub fn send(&self, msg: &ClientMessage) -> Result<(), StreamError> {
-        self.stream.handle(msg)
+        let result = self.stream.handle(msg);
+        self.stream.flush_observer();
+        result
     }
 
     /// Next queued event, if any.
