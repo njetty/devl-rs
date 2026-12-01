@@ -224,13 +224,13 @@ impl Qwen3AsrMelFrontend {
 
 /// Recursive mixed-radix complex FFT for arbitrary composite sizes (`400 = 2^4 * 5^2`).
 #[derive(Debug, Clone)]
-struct MixedRadixFft {
+pub(crate) struct MixedRadixFft {
     n: usize,
     twiddle: Vec<(f64, f64)>,
 }
 
 impl MixedRadixFft {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         let twiddle = (0..n)
             .map(|k| {
                 let angle = -2.0 * std::f64::consts::PI * k as f64 / n as f64;
@@ -240,7 +240,7 @@ impl MixedRadixFft {
         Self { n, twiddle }
     }
 
-    fn transform(&self, input: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    pub(crate) fn transform(&self, input: &[(f64, f64)]) -> Vec<(f64, f64)> {
         debug_assert_eq!(input.len(), self.n);
         let mut out = vec![(0.0, 0.0); self.n];
         self.recurse(input, 1, self.n, &mut out);
