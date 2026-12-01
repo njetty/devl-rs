@@ -19,7 +19,7 @@ use devl_candle::qwen3_asr::{
     Qwen3AsrBackendConfig, Qwen3AsrDecodeState, Qwen3AsrDecoder, Qwen3AsrError, Qwen3AsrTextConfig,
     argmax_rows,
 };
-use devl_core::{DevlBackend, DevlSession, SessionConfig, TokenId};
+use devl_core::{DevlBackend, DevlSession, SessionConfig, TokenId, VerifyRow};
 
 const PAD: u32 = 7;
 const PREFIX: [u32; 3] = [1, 2, 3];
@@ -218,9 +218,18 @@ fn backend_config() -> Qwen3AsrBackendConfig {
 }
 
 fn build(cfg: Qwen3AsrBackendConfig, text: Qwen3AsrTextConfig) -> Qwen3AsrBackend {
+    let weights = weights(&text, 11, true);
+    build_with_weights(cfg, text, weights)
+}
+
+fn build_with_weights(
+    cfg: Qwen3AsrBackendConfig,
+    text: Qwen3AsrTextConfig,
+    weights: HashMap<String, Tensor>,
+) -> Qwen3AsrBackend {
     let a = audio_config();
     let encoder = Qwen3AsrAudioEncoder::load(a.clone(), synthetic_vb(&a, DType::F32)).unwrap();
-    let vb = VarBuilder::from_tensors(weights(&text, 11, true), DType::F32, &Device::Cpu);
+    let vb = VarBuilder::from_tensors(weights, DType::F32, &Device::Cpu);
     let decoder = Qwen3AsrDecoder::load(text, vb.pp("thinker")).unwrap();
     Qwen3AsrBackend::new(encoder, decoder, cfg).unwrap()
 }
@@ -982,5 +991,174 @@ fn rejected_draft_rolls_back_and_resumes_to_offline_greedy_on_reused_windows() {
         // The cache keeps the verified prefix plus the corrected token's predecessors only.
         assert_eq!(*log.rollbacks.last().unwrap(), bad_at);
         assert_eq!(result.decode_steps, expected.len() - (bad_at + 1));
+    }
+}
+
+#[test]
+fn batched_verification_matches_scalar_with_uneven_rows_and_exact_ties() {
+    let text = text_config();
+    let mut tied = weights(&text, 11, true);
+    let head = tied.get_mut("thinker.lm_head.weight").unwrap();
+    *head = head
+        .narrow(0, 0, 1)
+        .unwrap()
+        .repeat((text.vocab_size, 1))
+        .unwrap();
+
+    for (b, exact_ties) in [
+        (backend(), false),
+        (build_with_weights(backend_config(), text, tied), true),
+    ] {
+        let encodings = [5_000, 13_000, 20_000]
+            .map(|n| b.encode_audio(&noise(n, 0.4, n as u64), None).unwrap());
+        assert!(
+            encodings
+                .windows(2)
+                .all(|pair| pair[0].cached_prefix_len() < pair[1].cached_prefix_len())
+        );
+        assert!(
+            encodings
+                .windows(2)
+                .all(|pair| pair[0].audio_tokens() < pair[1].audio_tokens())
+        );
+        let drafts: [&[u32]; 3] = [&[], &[7, 4, 2, 9, 6], &[3]];
+        for order in [&[1, 0, 2][..], &[2, 1][..], &[1][..]] {
+            let mut caches: Vec<_> = order.iter().map(|_| b.new_kv_cache().unwrap()).collect();
+            let mut rows: Vec<_> = order
+                .iter()
+                .zip(&mut caches)
+                .map(|(&i, kv)| VerifyRow {
+                    encoding: &encodings[i],
+                    kv,
+                    draft: drafts[i],
+                })
+                .collect();
+            assert_eq!(b.verify_batch_prefix(&rows), rows.len());
+            let results = b.verify_batch(&mut rows).unwrap();
+            for ((&i, mut cache), result) in order.iter().zip(caches).zip(results) {
+                let (expected, expected_logits, mut scalar_cache) =
+                    verify_logits(&b, &encodings[i], drafts[i]);
+                let result = result.unwrap();
+                let actual_logits = result.logits.unwrap();
+                assert_eq!(result.argmax_tokens, expected);
+                assert_eq!(expected.len(), drafts[i].len().max(1));
+                assert_eq!(
+                    cache.prompt_len(),
+                    encodings[i].audio_tokens() + PREFIX.len() + SUFFIX.len()
+                );
+                assert_eq!(
+                    cache.len(),
+                    cache.prompt_len() + drafts[i].len().saturating_sub(1)
+                );
+                if order.len() == 1 {
+                    assert_eq!(actual_logits, expected_logits);
+                } else {
+                    assert!(max_diff(&actual_logits, &expected_logits) < 1e-4);
+                }
+                if exact_ties {
+                    assert!(expected.iter().all(|&token| token == 0));
+                    assert!(
+                        actual_logits
+                            .iter()
+                            .all(|row| row.iter().all(|&v| v == row[0]))
+                    );
+                }
+                assert!(
+                    b.decode_step(&encodings[(i + 1) % 3], &mut cache, 3)
+                        .is_err()
+                );
+                let keep = drafts[i].len().saturating_sub(2);
+                b.rollback_kv(&mut cache, keep).unwrap();
+                b.rollback_kv(&mut scalar_cache, keep).unwrap();
+                assert_eq!(cache.len(), cache.prompt_len() + keep);
+                for seed in [3, 7, 12] {
+                    let a = b.decode_step(&encodings[i], &mut cache, seed).unwrap();
+                    let r = b
+                        .decode_step(&encodings[i], &mut scalar_cache, seed)
+                        .unwrap();
+                    assert_eq!(cache.len(), scalar_cache.len());
+                    assert_eq!(a.token, r.token);
+                    assert!(max_diff(&[a.logits.unwrap()], &[r.logits.unwrap()]) < 1e-4);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn verification_batch_admission_is_bounded_and_preserves_fifo_fallback() {
+    let b = backend();
+    let pcm = noise(5_000, 0.4, 25);
+    let enc = b.encode_audio(&pcm, None).unwrap();
+    let foreign = backend().encode_audio(&pcm, None).unwrap();
+    let mut caches = [(); 9].map(|()| b.new_kv_cache().unwrap());
+    let mut rows: Vec<_> = caches
+        .iter_mut()
+        .map(|kv| VerifyRow {
+            encoding: &enc,
+            kv,
+            draft: &[],
+        })
+        .collect();
+    assert_eq!(b.verify_batch_prefix(&rows), 8);
+    rows[3].encoding = &foreign;
+    assert_eq!(b.verify_batch_prefix(&rows), 3);
+    rows[1].draft = &[64, 0];
+    assert_eq!(b.verify_batch_prefix(&rows), 1);
+    let oversized = vec![0; b.decoder().config().max_position_embeddings];
+    rows[0].draft = &oversized;
+    assert_eq!(b.verify_batch_prefix(&rows), 0);
+    assert!(rows.iter().all(|row| row.kv.is_empty()));
+}
+
+#[test]
+fn projected_batch_workspace_can_split_individually_eligible_rows() {
+    let b = build(
+        backend_config(),
+        Qwen3AsrTextConfig {
+            max_position_embeddings: 4096,
+            ..text_config()
+        },
+    );
+    let enc = b.encode_audio(&noise(5_000, 0.4, 25), None).unwrap();
+    // Each row is inside the model context and fits the estimated workspace alone.
+    // The attention workspace for the two padded rows together exceeds the limit.
+    let draft = vec![0; 1_600];
+    let mut caches = [(); 2].map(|()| b.new_kv_cache().unwrap());
+    let mut rows = caches.each_mut().map(|kv| VerifyRow {
+        encoding: &enc,
+        kv,
+        draft: &draft,
+    });
+    assert_eq!(b.verify_batch_prefix(&rows), 1);
+    assert_eq!(b.verify_batch_prefix(&rows[1..]), 1);
+    rows[1].draft = &[];
+    assert_eq!(b.verify_batch_prefix(&rows), 1);
+    rows[0].draft = &[];
+    assert_eq!(b.verify_batch_prefix(&rows), 2);
+    assert!(rows.iter().all(|row| row.kv.is_empty()));
+}
+
+#[test]
+fn batched_session_commit_matches_scalar_with_mixed_draft_lengths() {
+    let b = backend();
+    let clips = [noise(5_000, 0.4, 22), noise(20_000, 0.4, 23)];
+    let seeded = [vec![], vec![4, 8, 5, 2, 7]];
+    let sessions = || {
+        std::array::from_fn::<_, 2, _>(|i| {
+            let mut s = DevlSession::new(&b, session_config(false)).unwrap();
+            s.push_audio(&clips[i]).unwrap();
+            s.seed_draft_for_test(seeded[i].clone(), 0);
+            s
+        })
+    };
+    let expected = sessions().map(|mut s| s.commit().unwrap().clone());
+    for limit in [0, 1, 2] {
+        let mut rows = sessions();
+        let mut refs: Vec<_> = rows.iter_mut().collect();
+        let results = DevlSession::commit_batch(&mut refs, limit);
+        for (a, r) in results.into_iter().zip(&expected) {
+            assert_eq!(&a.unwrap(), r, "batch limit {limit}");
+        }
     }
 }

@@ -1053,6 +1053,17 @@ fallback. An opted-in backend implements the corresponding `verify_batch` or
 counts surface as per-session `BatchError` values for the affected dispatch.
 Other failures retain their underlying `DevlError` as a row error.
 
+Qwen3-ASR batches verification when callers opt in through a session batch size
+greater than one. The implementation supports CPU `f32`, up to eight rows and
+a 256 MiB estimated working tensor budget for each padded group. Other devices,
+dtypes, or groups beyond the budget use the scalar path as needed. Each row
+reuses its own audio encoding and cached prefix. The decoder left-pads cached
+prefixes and right-pads appended embeddings, masks both padding regions and
+future keys, and rotates new keys and queries at their row's logical positions.
+The returned cache is a compact copy of the row's real KV span, and the head
+projects only the requested verification positions. Resumed decode uses the
+scalar hook.
+
 ### 7.4 Admission, priority, and collection delay
 
 Core provides the opt-in `BatchScheduler` for pass admission. Its bounds cover
@@ -1168,6 +1179,13 @@ insufficient. Document the tested device, dtype, and shape range for batch
 eligibility. Treat token divergences from numerical near ties as observable in
 opt-in runs and record the first differing position and the top-two margins
 when diagnostics are available.
+
+Qwen3-ASR uses the lowest token ID for exact ties in both verification paths.
+Synthetic CPU `f32` tests cover uneven cached prefixes, different audio lengths,
+draft lengths of zero, one, and five, permuted rows,
+tied logits, and scalar continuation after rollback. Real-checkpoint and GPU
+batch parity have not been established. Use scalar execution when exact scalar
+token parity is required.
 
 ### 7.7 Correctness tests and benchmark plan
 

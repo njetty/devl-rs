@@ -59,10 +59,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use candle_core::{DType, Device, Tensor};
-use devl_core::{DevlBackend, StepOutput, TokenId, VerifyOutput};
+use devl_core::{BatchResult, DevlBackend, StepOutput, TokenId, VerifyOutput, VerifyRow};
 
 use super::config::STOP_TOKEN_IDS;
-use super::decoder::{Qwen3AsrDecoder, argmax_rows};
+use super::decoder::{Qwen3AsrDecoder, VerifyInput, argmax_rows};
 use super::encoder::Qwen3AsrAudioEncoder;
 use super::frontend::{HOP_LENGTH, MAX_SAMPLES, prepare_pcm, samples_to_finalize_frame};
 use super::kv_cache::Qwen3AsrKvCache;
@@ -274,11 +274,18 @@ impl Qwen3AsrDecodeState {
     }
 }
 
+const MAX_VERIFY_BATCH_ROWS: usize = 8;
+const VERIFY_WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
+
 static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Qwen3-ASR [`DevlBackend`] over Candle.
 ///
 /// All methods take `&self`, so one loaded backend can be shared through an `Arc`.
+///
+/// A session batch size greater than one opts into batched verification on CPU `f32`,
+/// subject to the padded workspace budget. Batch shapes can change rounding near ties.
+/// Use the scalar session methods or a batch size of one for scalar numerical behavior.
 pub struct Qwen3AsrBackend {
     id: u64,
     encoder: Qwen3AsrAudioEncoder,
@@ -409,6 +416,53 @@ impl Qwen3AsrBackend {
             ));
         }
         Ok(())
+    }
+
+    fn verify_input<'a>(
+        &self,
+        encoding: &'a Qwen3AsrAudioEncoding,
+        draft: &[TokenId],
+    ) -> Result<VerifyInput<'a>, Qwen3AsrError> {
+        self.check_encoding(encoding)?;
+        let mut parts = Vec::with_capacity(3);
+        if let Some(tail) = &encoding.tail {
+            parts.push(tail.clone());
+        }
+        parts.push(self.decoder.embed_tokens(&self.config.prompt_suffix)?);
+        if draft.len() > 1 {
+            parts.push(self.decoder.embed_tokens(&draft[..draft.len() - 1])?);
+        }
+        Ok(VerifyInput {
+            prefix: &encoding.prefix_kv,
+            embeds: Tensor::cat(&parts, 0)?,
+            logit_rows: draft.len().max(1),
+        })
+    }
+
+    fn finish_verification(
+        &self,
+        encoding: &Qwen3AsrAudioEncoding,
+        kv: &mut Qwen3AsrDecodeState,
+        cache: Qwen3AsrKvCache,
+        logits: &Tensor,
+    ) -> Result<VerifyOutput, Qwen3AsrError> {
+        let prompt_len = self.prompt_len(encoding.audio_tokens);
+        debug_assert_eq!(cache.len(), prompt_len + logits.dims()[0] - 1);
+        let argmax_tokens = argmax_rows(logits)?;
+        let logits = self
+            .config
+            .return_logits
+            .then(|| logits.to_vec2::<f32>())
+            .transpose()?;
+        *kv = Qwen3AsrDecodeState {
+            cache,
+            encoding_identity: Some(Arc::clone(&encoding.identity)),
+            prompt_len,
+        };
+        Ok(VerifyOutput {
+            argmax_tokens,
+            logits,
+        })
     }
 
     /// Longest prefix of the prior's final windows that may be reused for `pcm`.
@@ -590,40 +644,97 @@ impl DevlBackend for Qwen3AsrBackend {
         kv: &mut Self::KvCache,
         draft: &[TokenId],
     ) -> Result<VerifyOutput, Self::Error> {
-        self.check_encoding(encoding)?;
-        let k = draft.len();
-        // The cached prefix is shared. Appending allocates new tensors, so it is never mutated.
-        let mut cache = encoding.prefix_kv.fork();
-
-        let mut parts = Vec::with_capacity(3);
-        if let Some(tail) = &encoding.tail {
-            parts.push(tail.clone());
-        }
-        parts.push(self.decoder.embed_tokens(&self.config.prompt_suffix)?);
-        let prompt_len = self.prompt_len(encoding.audio_tokens);
-        if k > 1 {
-            parts.push(self.decoder.embed_tokens(&draft[..k - 1])?);
-        }
-        let embeds = Tensor::cat(&parts, 0)?;
-        let rows = k.max(1);
-        let logits = self.decoder.prefill(&embeds, &mut cache, rows)?;
-        debug_assert_eq!(cache.len(), prompt_len + k.saturating_sub(1));
-        let argmax_tokens = argmax_rows(&logits)?;
+        let input = self.verify_input(encoding, draft)?;
+        let mut cache = input.prefix.fork();
         let logits = self
-            .config
-            .return_logits
-            .then(|| logits.to_vec2::<f32>())
-            .transpose()?;
+            .decoder
+            .prefill(&input.embeds, &mut cache, input.logit_rows)?;
+        self.finish_verification(encoding, kv, cache, &logits)
+    }
 
-        *kv = Qwen3AsrDecodeState {
-            cache,
-            encoding_identity: Some(Arc::clone(&encoding.identity)),
-            prompt_len,
-        };
-        Ok(VerifyOutput {
-            argmax_tokens,
-            logits,
-        })
+    fn verify_batch_prefix(
+        &self,
+        rows: &[VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        // The ragged RoPE and attention path is enabled only on CPU f32.
+        if !self.decoder.device().is_cpu() || self.decoder.dtype() != DType::F32 {
+            return 0;
+        }
+        let cfg = self.decoder.config();
+        // Estimate working storage in f32 elements, including accumulated row KV,
+        // packed/expanded KV, attention scores/probabilities, and head output/readback.
+        let kv = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
+        let q = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
+        let cache_width = kv
+            .saturating_mul(cfg.num_hidden_layers)
+            .saturating_mul(2)
+            .saturating_add(kv.saturating_mul(8))
+            .saturating_add(q.saturating_mul(4));
+        let attention_width = cfg.num_attention_heads.saturating_mul(4).saturating_add(1);
+        let activation_width = cfg
+            .hidden_size
+            .saturating_add(cfg.intermediate_size)
+            .saturating_add(q)
+            .saturating_mul(8);
+        let (mut prefix, mut append, mut logit_rows) = (0, 0, 0usize);
+        for (i, row) in rows.iter().take(MAX_VERIFY_BATCH_ROWS).enumerate() {
+            let k = row.draft.len().max(1);
+            let cached = row.encoding.prefix_kv.len();
+            let total = self
+                .prompt_len(row.encoding.audio_tokens)
+                .saturating_add(k - 1);
+            if row.encoding.backend_id != self.id
+                || total > cfg.max_position_embeddings
+                || row.draft[..k.saturating_sub(1)]
+                    .iter()
+                    .any(|&id| id as usize >= cfg.vocab_size)
+            {
+                return i;
+            }
+            prefix = prefix.max(cached);
+            append = append.max(total - cached);
+            logit_rows = logit_rows.saturating_add(k);
+            let positions = prefix.saturating_add(append);
+            let elements = positions
+                .saturating_mul(cache_width)
+                .saturating_add(
+                    append.saturating_mul(
+                        positions
+                            .saturating_mul(attention_width)
+                            .saturating_add(activation_width),
+                    ),
+                )
+                .saturating_mul(i + 1)
+                .saturating_add(logit_rows.saturating_mul(cfg.vocab_size).saturating_mul(3));
+            if elements > VERIFY_WORKSPACE_BYTES / size_of::<f32>() {
+                return i;
+            }
+        }
+        rows.len().min(MAX_VERIFY_BATCH_ROWS)
+    }
+
+    fn verify_batch(
+        &self,
+        rows: &mut [VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<VerifyOutput, Self::Error> {
+        if rows.len() < 2 || self.verify_batch_prefix(rows) != rows.len() {
+            return Ok(rows
+                .iter_mut()
+                .map(|row| self.verify_draft(row.encoding, row.kv, row.draft))
+                .collect());
+        }
+        let inputs = rows
+            .iter()
+            .map(|row| self.verify_input(row.encoding, row.draft))
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = self.decoder.prefill_batch(&inputs)?;
+        Ok(rows
+            .iter_mut()
+            .zip(outputs)
+            .map(|(row, (logits, cache))| {
+                self.finish_verification(row.encoding, row.kv, cache, &logits)
+            })
+            .collect())
     }
 
     fn rollback_kv(&self, kv: &mut Self::KvCache, accepted_len: usize) -> Result<(), Self::Error> {
