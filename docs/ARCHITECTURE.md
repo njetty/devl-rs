@@ -1468,17 +1468,13 @@ Constraints that differ from the Qwen3-ASR contract:
 - **Observed**: `candle-core` 0.11.1 with feature `cuda` builds against CUDA 13.0 on the development machine (compute capability 12.1) and runs a BF16 matmul and an elementwise op on the GPU (8.11). This shows only that the toolchain path works. No model code was run.
 - Implementation size (Projection, from 8.3): a NeMo-style ASR encoder, the diarization encoder and head, the Nemotron-H language model (Mamba-2 mixer with chunked scan and recurrent update, MoE with the routing in 8.3, attention without positions), the replay cache, and a name-mapping loader. `candle-transformers` 0.11.1 contains a standalone `mamba2` model with both the chunked scan and the single-step update, but no Nemotron-H, no NeMo encoder, and no Sortformer model.
 
-### 8.10 Scope Decision Required
+### 8.10 v0.3.0 Scope
 
-Upstream feasibility is established. The pinned checkpoint loads and produces a deterministic-greedy reference transcript on the development machine with the upstream implementation (8.9, 8.12). The compatibility contract in 8.2 to 8.8 is specified, and nothing found conflicts with the `DevlBackend` contract or the replay design in 8.7.
-
-This does not mean `devl-rs` supports the model. There is no Rust implementation, and Rust-to-reference parity is unproven. The remaining risk is implementation size and BF16 GPU-only parity (8.9), not compatibility. Options for the maintainer:
-
-- **A. Keep this checkpoint as the v0.3.0 target.** The prerequisite named in the previous revision of this section (a recorded upstream BF16 greedy reference on accessible hardware) is now met. Parity is BF16 on CUDA only, on a machine with at least about 80 GiB of free accelerator-visible memory. The backend should be split into several issues (audio model and speaker activity, language model, replay cache, integration and parity). The first of them must extend the 8.12 script to record the speaker-threshold distance.
-- **B. Keep the replay rollback, defer the real checkpoint.** Implement the 8.7 replay cache and protocol tests in `devl-candle` against a small Nemotron-H-shaped model with deterministic synthetic weights, as v0.1.0 did for Whisper. Move real-checkpoint support and real-audio parity to a later milestone. This changes v0.3.0 scope and needs a roadmap decision.
-- **C. Drop the additional state-space backend from v0.3.0.** Also a roadmap change.
-
-Recommendation: A. The milestone decision to accept the size of that work for v0.3.0 is flagged here for the maintainer before any backend issue starts. This document does not change `docs/ROADMAP.md`.
+The pinned Nemotron checkpoint is the v0.3.0 target. The scalar Candle
+implementation supports single-chunk audio and has been validated against the
+upstream BF16 reference on CUDA for one fixture (8.13). The
+`DevlBackend` adapter and streaming parity validation are pending. Batching,
+multi-chunk audio, and alternate checkpoint variants are outside this scope.
 
 ### 8.11 Fixture and Local Procedure (Observed)
 
@@ -1745,4 +1741,4 @@ The test refuses to load unless at least 80 GiB are available. Observed `MemAvai
 | Rust top-2 margins | index 0: 4.0 (upstream 3.0); index 18: 5.125 (upstream 1.0); index 26: 5.5 (upstream 4.0); smallest Rust margin 4.0 |
 | Replay on the real model | state at `P` plus 19 replayed step rows equals the stepped state bit for bit; the next logits are bitwise equal |
 
-Reading: each block reproduces upstream to within BF16 rounding when given the same input, and the speaker threshold is not crossed. The growth over 52 blocks is accumulated BF16 rounding, not a missing operation, but it is large enough to move the top-2 margins by up to about 4 logits. The ids match on this fixture; the margin at index 18 shows that another clip, or another kernel choice upstream, can still flip a low-margin position. Exactness of this backend against upstream is therefore established for this fixture only, and later parity reports must print the first differing index with both margins.
+Reading: each block reproduces upstream to within BF16 rounding when given the same input, and the speaker threshold is not crossed. The growth over 52 blocks is consistent with accumulated differences in BF16 rounding and operation order. The top-2 margin at index 18 shifts from 1.0 to 5.125. The ids match on this fixture; the margin at index 18 shows that another clip, or another kernel choice upstream, can still flip a low-margin position. Exactness of this backend against upstream is therefore established for this fixture only, and later parity reports must print the first differing index with both margins.

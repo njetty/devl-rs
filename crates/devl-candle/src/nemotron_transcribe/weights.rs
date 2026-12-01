@@ -3,8 +3,8 @@
 //! The pinned `model.safetensors` is 67.5 GB. It is never memory mapped: the header is parsed
 //! once, and each tensor is read with one positioned read into a host buffer of exactly its byte
 //! length, copied to the target device, and released before the next read. Only tensors that a
-//! component asks for are read, so the multi-token prediction heads, the word-timestamp head,
-//! and the stored frontend copies used only by NeMo training are never touched.
+//! component asks for are read, so the multi-token prediction heads and the word-timestamp head
+//! are never touched. The frontend reads its stored filter bank and window.
 //!
 //! Tensor names are those of the NeMo export (`docs/ARCHITECTURE.md` Section 8.3), for example
 //! `llm.model.layers.0.mixer.in_proj.weight` and `perception.encoder.asr_encoder.layers.0.attn.w_qkv.weight`.

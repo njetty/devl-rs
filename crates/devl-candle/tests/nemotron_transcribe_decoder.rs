@@ -400,6 +400,12 @@ fn input_and_state_boundaries_are_rejected_without_side_effects() {
         state.restore(mamba[..1].to_vec(), 3),
         Err(NemotronError::InvalidState(_))
     ));
+    let mut wrong_dtype = mamba.clone();
+    wrong_dtype[0].ssm = wrong_dtype[0].ssm.to_dtype(DType::F64).unwrap();
+    assert!(matches!(
+        state.restore(wrong_dtype, 3),
+        Err(NemotronError::InvalidState(_))
+    ));
     assert_states_bitwise_equal(&state, &before);
     let (_, inputs) = d.forward_ids(&[1], &mut state.clone()).unwrap();
     let mut short = inputs[0].clone();

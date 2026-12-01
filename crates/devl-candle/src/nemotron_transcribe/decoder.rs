@@ -151,9 +151,14 @@ impl DecoderState {
                     let new = mamba
                         .next()
                         .ok_or_else(|| NemotronError::InvalidState("missing Mamba state".into()))?;
-                    if new.conv.dims() != old.conv.dims() || new.ssm.dims() != old.ssm.dims() {
+                    let compatible = |new: &Tensor, old: &Tensor| {
+                        new.dims() == old.dims()
+                            && new.dtype() == old.dtype()
+                            && new.device().same_device(old.device())
+                    };
+                    if !compatible(&new.conv, &old.conv) || !compatible(&new.ssm, &old.ssm) {
                         return Err(NemotronError::InvalidState(
-                            "Mamba state shapes differ".into(),
+                            "Mamba state shapes, dtypes, or devices differ".into(),
                         ));
                     }
                     LayerState::Mamba(new)
