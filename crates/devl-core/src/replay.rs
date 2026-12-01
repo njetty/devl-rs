@@ -25,7 +25,7 @@
 //! Positions count generated tokens after the prompt boundary, starting at
 //! `0`, matching the `accepted_len` argument of `rollback_kv`. Input `i` is
 //! the input of the transition that took the state from length `i` to length
-//! `i + 1`. Rolling back to length `m` keeps inputs `0..m`.
+//! `i + 1`. Rolling back to length `m` keeps inputs `floor..m`.
 //!
 //! # Bounds and retention
 //!
@@ -37,19 +37,17 @@
 //! - At most [`ReplayHistory::capacity`] inputs are retained
 //!   (`len - floor <= capacity`). A transition that would exceed it is
 //!   rejected before the backend closure runs. Inputs are never evicted
-//!   implicitly, so a rollback that was legal stays legal until the caller
-//!   folds or resets.
+//!   implicitly. The caller can drop inputs explicitly by rolling back, folding,
+//!   rewinding, or resetting.
 //!
-//! For one DEVL pass, a capacity of `SessionConfig::max_tokens` is sufficient:
-//! the protocol never feeds more than `max_tokens - 1` generated positions.
+//! For one DEVL pass, a capacity of `SessionConfig::max_tokens` is sufficient.
 //!
 //! # Failure behavior
 //!
-//! Every mutating method either completes or leaves the history unchanged.
-//! Bounds are checked before any backend closure runs. Replay runs on a copy
-//! of the checkpoint, and the result replaces the current state only after
-//! the closure returns `Ok`. A failed transition or replay therefore keeps the
-//! previous state, checkpoint, and inputs intact.
+//! On a returned error the history retains its previous state, checkpoint,
+//! and inputs, provided the backend honors the state isolation contract.
+//! Bounds are checked before any backend closure runs. Replay only installs
+//! the rebuilt state after the closure returns `Ok`.
 
 use std::num::NonZeroUsize;
 
@@ -72,6 +70,10 @@ pub enum ReplayError<E> {
         /// Maximum number of retained inputs.
         capacity: usize,
     },
+
+    /// Appending positions would exceed the range of `usize`.
+    #[error("replay position would exceed usize::MAX")]
+    PositionOverflow,
 
     /// The requested length is greater than the current length.
     #[error("requested length {requested} is beyond the current length {len}")]
@@ -114,6 +116,11 @@ pub enum ReplayError<E> {
 /// convolution states). It must be [`Clone`], because rollback replays onto a
 /// copy of the checkpoint. `I` is the backend's per-position transition input
 /// (for example the cached pre-convolution rows of each state-space layer).
+///
+/// State clones may share immutable storage. Transitions and replay must
+/// leave existing states and recorded inputs untouched, including any storage
+/// shared by a clone. Use new storage or copy-on-write for mutations. The
+/// history cannot undo side effects in backend code.
 ///
 /// ```
 /// use std::convert::Infallible;
@@ -187,9 +194,9 @@ impl<S: Clone, I> ReplayHistory<S, I> {
         self.capacity.get()
     }
 
-    /// Number of positions that can be appended before the capacity is reached.
+    /// Number of positions that can be appended within the retention and index limits.
     pub fn remaining_capacity(&self) -> usize {
-        self.capacity.get() - self.inputs.len()
+        (self.capacity.get() - self.inputs.len()).min(usize::MAX - self.len())
     }
 
     /// Decoder state after [`len`](Self::len) positions.
@@ -326,7 +333,10 @@ impl<S: Clone, I> ReplayHistory<S, I> {
     }
 
     fn check_capacity<E>(&self, requested: usize) -> Result<(), ReplayError<E>> {
-        if requested > self.remaining_capacity() {
+        if requested > usize::MAX - self.len() {
+            return Err(ReplayError::PositionOverflow);
+        }
+        if requested > self.capacity.get() - self.inputs.len() {
             return Err(ReplayError::CapacityExceeded {
                 requested,
                 retained: self.inputs.len(),
@@ -569,6 +579,24 @@ mod tests {
                 capacity: 3
             }
         );
+    }
+
+    #[test]
+    fn append_rejects_position_overflow_before_running_transition() {
+        let mut history: ReplayHistory<u64, ()> = ReplayHistory::new(7, cap(4));
+        history.floor = usize::MAX - 1;
+        assert_eq!(history.remaining_capacity(), 1);
+        history
+            .advance(|s| Ok::<_, &'static str>((*s + 1, ())))
+            .unwrap();
+        assert_eq!(history.len(), usize::MAX);
+        assert_eq!(history.remaining_capacity(), 0);
+        assert_eq!(
+            history.advance(|_| -> Result<(u64, ()), &'static str> { panic!("must not run") }),
+            Err(ReplayError::PositionOverflow)
+        );
+        assert_eq!(*history.state(), 8);
+        assert_eq!(history.inputs(), &[()]);
     }
 
     #[test]
