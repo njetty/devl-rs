@@ -1274,7 +1274,7 @@ results.
 
 This section records the selection work for the additional state-space ASR backend planned for v0.3.0. It is a specification and feasibility record. No backend code exists for this model.
 
-**Status: candidate selected, not pinned as supported.** The checkpoint below is the only candidate found that matches the scope (offline ASR, autoregressive decoder with recurrent state, public weights). Its metadata, weight layout, frontend, and prompt were checked against primary sources, and the upstream frontend and prompt were run locally on a real-audio fixture. The model itself was not loaded and no reference transcript was produced on the development machine (8.9). A scope decision is required before backend work starts (8.10).
+**Status: checkpoint pinned as the target, upstream reference recorded, no Rust backend.** The checkpoint below is the only candidate found that matches the scope (offline ASR, autoregressive decoder with recurrent state, public weights). Its metadata, weight layout, frontend, and prompt were checked against primary sources. The pinned BF16 weights were loaded with the upstream Transformers implementation on the development machine's GPU, and a deterministic greedy reference transcript of a real-audio fixture was recorded (8.6, 8.12). This establishes that loading and reference inference are feasible upstream. It says nothing yet about a Rust implementation: `devl-candle` has no code for this model, and no Rust output has been compared with the reference. The milestone scope decision for the backend is in 8.10.
 
 Conventions follow Section 6, with one addition:
 
@@ -1354,7 +1354,7 @@ Consequence: no encoder output or audio embedding can be reused across encodings
 - The ASR encoder attends over chunks of 500 encoder frames (40 s), each run with up to 50 extra frames (4 s) of context on each side, keeping only the chunk's own outputs. A clip of at most 40 s is a single bidirectional pass.
 - The diarization model uses the same chunking. Past 40 s it carries a speaker cache that selects frames with top-k scoring.
 - Speaker activity: sigmoid of the diarization logits, averaged over each 8-frame group, then compared with a hard threshold of 0.5. The binary activity vector is LayerNorm-ed and multiplied by a fixed sinusoidal table (8 x 1280). The result is added to the LayerNorm-ed ASR encoder output, which the projector maps to 2688.
-- The hard threshold is a discontinuity. A speaker probability within rounding distance of 0.5 can change the audio embeddings across devices or dtypes. A parity report must print the smallest distance to the threshold, in the same way the Qwen3-ASR report prints the smallest top-2 logit margin.
+- The hard threshold is a discontinuity. A speaker probability within rounding distance of 0.5 can change the audio embeddings across devices or dtypes. A parity report must print the smallest distance to the threshold, in the same way the Qwen3-ASR report prints the smallest top-2 logit margin. The recorded reference (8.12) did not capture speaker probabilities, so that distance is not yet known for the fixture.
 - Design: the first backend supports clips of at most 40 s (one chunk) and rejects longer audio with an error. Multi-chunk encoding and the speaker cache are a later extension.
 
 ### 8.6 Prompt, Stop Token, and Greedy Reference (Upstream, Observed)
@@ -1363,6 +1363,32 @@ Consequence: no encoder output or audio embedding can be reused across encodings
 - The single stop id is 11 (`<|im_end|>`, `generation_config.json`). The default `is_eos_token` suffices.
 - Greedy reference: `generate` with `do_sample=False`, one beam, no logits processors, the default prompt, no system or context text, BF16 language model as upstream loads it. Compare raw ids including the stop id. The model card's repetition clean-up acts on decoded text and is not part of token parity.
 - Out of scope: custom prompts, context biasing, speaker-tag and timestamp output, translation, and thinking mode.
+
+**Observed** greedy reference on the fixture (procedure in 8.12): prompt length 223, matching the processor-only run in 8.11. 53 generated ids, the last being the stop id 11:
+
+```text
+15266, 4837, 2876, 3506, 1121, 6816, 32431, 1321, 21371, 1317,
+49922, 50639, 1294, 9333, 32049, 1121, 5090, 27863, 3950, 2453,
+3950, 1394, 1261, 1394, 4829, 1620, 1046, 2182, 7534, 1736,
+1317, 4283, 1294, 1420, 13988, 1513, 2269, 3535, 1307, 33052,
+1408, 21908, 11828, 1044, 1321, 1514, 1710, 3930, 1317, 1650,
+10912, 37490, 11
+```
+
+Decoded with special tokens skipped: "going along slushy country roads and speaking to damp audiences in draughty schoolrooms day after day for a fortnight. He'll have to put in an appearance at some place of worship on Sunday morning, and he can come to us immediately afterwards".
+
+Top-2 logit margin at each generated position (BF16 logits, converted to F32 before `topk`):
+
+```text
+3.0, 20.75, 16.25, 16.5, 18.75, 16.25, 17.0, 14.75, 16.625, 26.0,
+16.125, 17.09375, 27.5, 15.0, 18.5, 27.25, 20.0, 12.75, 1.0, 18.0,
+18.0, 22.0, 18.5, 11.0, 26.5, 21.25, 4.0, 19.25, 13.5, 17.5,
+24.0, 23.5, 30.375, 16.25, 20.25, 25.0, 18.75, 13.75, 26.375, 23.5,
+22.0, 19.75, 15.75, 7.5, 20.75, 15.25, 20.0, 20.0, 27.5, 24.25,
+16.0, 14.5, 5.0
+```
+
+The smallest margin is 1.0, at generated index 18 (id 3950). Indices 0 (3.0) and 26 (4.0) are next. Logit magnitudes were not recorded, so the margin cannot be expressed in BF16 units here. Index 18 is the position where a Rust BF16 implementation with different rounding is most likely to diverge first. A divergence there must be reported with this margin, not treated as a defect by itself.
 
 ### 8.7 Decoder State and Replay Rollback (Design)
 
@@ -1412,12 +1438,18 @@ Evidence obtained (Observed):
 - Checkpoint metadata, license, file size, and LFS hash from the Hub API at the pinned revision.
 - The complete safetensors header (563016 bytes) read by HTTP range request, giving the tensor names, dtypes, shapes, and sizes in 8.3.
 - The upstream processor at the pinned revision, run under `transformers` 5.24.1 on CPU against the fixture: frame count, audio token count, prompt ids, deterministic features over two runs, and the crop test in 8.4 (8.11).
+- The pinned `model.safetensors` downloaded in full (67496013734 bytes, sha256 recomputed locally and equal to the LFS hash in 8.2, 8.12).
+- Upstream loading and reference inference: the whole checkpoint loaded in BF16 onto the GB10 GPU with `transformers` 5.24.1 and `torch` 2.9.1+cu130, without CPU or disk offload and without quantization, and a greedy transcription of the fixture ran to the stop id. Prompt ids, generated ids, transcript, and per-position top-2 margins are recorded (8.6, 8.12). The process exited with status 0.
 
 Not obtained:
 
-- The weights were not downloaded. A measured range download from the Hub ran at 2.53 MB/s. At that rate the 67.5 GB file takes about 7.4 hours (Projection).
-- The model was not loaded and no reference transcript or logit margin exists. The development machine (8.11) has 121 GiB of memory shared by CPU and GPU, of which about 15 to 17 GiB were available because of other workloads. Greedy transcription needs about 60 GiB of BF16 weights plus about 1.4 GiB more for the audio model in F32 (Projection from 8.3).
-- No Rust code was written.
+- The smallest speaker-probability distance to the 0.5 threshold (8.5). The reference script did not capture diarization outputs. It must be added before the audio model parity work, by re-running the 8.12 procedure with a hook on the speaker-activity step.
+- Logit magnitudes and full logit vectors. Only top-2 margins were kept.
+- A second reference run. Run-to-run determinism of the BF16 GPU reference was not checked.
+- The optimized `causal_conv1d` and `mamba_ssm` kernels were not installed. Upstream logged that it fell back to its reference PyTorch implementations of the convolution, the chunked scan, and the recurrent update. The recorded ids are therefore those of the reference PyTorch path, which is also the closer match for a Rust port. A run with the optimized kernels may differ at low-margin positions.
+- No Rust code was written, and no Rust output has been compared with the reference.
+
+Loading constraint. On this machine CPU page cache and GPU allocations share the same 121 GiB, and the default loader stages the 67.5 GB file through a memory map. The recorded run required at least 80 GiB of available memory at start, and it read the weights with the safetensors `pread` backend instead of `mmap`, loaded tensors sequentially (`HF_DEACTIVATE_ASYNC_LOAD=1`), evicted the file from the page cache before loading, and capped the CUDA allocator at 68% of device memory. These change only how bytes reach the GPU, not the weights or the computation (8.12). A Rust loader on unified-memory hardware will face the same constraint and should read tensors one at a time rather than map the whole file.
 
 Constraints that differ from the Qwen3-ASR contract:
 
@@ -1428,13 +1460,15 @@ Constraints that differ from the Qwen3-ASR contract:
 
 ### 8.10 Scope Decision Required
 
-The acceptance criterion for this selection (a concrete supported checkpoint with evidence that loading and reference inference are feasible) is not met. The blocker is local resources, not compatibility: nothing found so far conflicts with the `DevlBackend` contract or the replay design in 8.7. Options for the maintainer:
+Upstream feasibility is established. The pinned checkpoint loads and produces a deterministic-greedy reference transcript on the development machine with the upstream implementation (8.9, 8.12). The compatibility contract in 8.2 to 8.8 is specified, and nothing found conflicts with the `DevlBackend` contract or the replay design in 8.7.
 
-- **A. Keep this checkpoint as the v0.3.0 target.** Before any backend issue starts, provide a machine with at least about 80 GiB of free accelerator-visible memory (the GB10 qualifies if other workloads are stopped), download the pinned weights, and record the upstream BF16 greedy ids and margins on the fixture with the procedure in 8.11. Parity is BF16 on GPU only. The backend should be split into several issues (audio model, language model, replay cache, integration and parity).
+This does not mean `devl-rs` supports the model. There is no Rust implementation, and Rust-to-reference parity is unproven. The remaining risk is implementation size and BF16 GPU-only parity (8.9), not compatibility. Options for the maintainer:
+
+- **A. Keep this checkpoint as the v0.3.0 target.** The prerequisite named in the previous revision of this section (a recorded upstream BF16 greedy reference on accessible hardware) is now met. Parity is BF16 on CUDA only, on a machine with at least about 80 GiB of free accelerator-visible memory. The backend should be split into several issues (audio model and speaker activity, language model, replay cache, integration and parity). The first of them must extend the 8.12 script to record the speaker-threshold distance.
 - **B. Keep the replay rollback, defer the real checkpoint.** Implement the 8.7 replay cache and protocol tests in `devl-candle` against a small Nemotron-H-shaped model with deterministic synthetic weights, as v0.1.0 did for Whisper. Move real-checkpoint support and real-audio parity to a later milestone. This changes v0.3.0 scope and needs a roadmap decision.
 - **C. Drop the additional state-space backend from v0.3.0.** Also a roadmap change.
 
-Recommendation: A, conditional on the reference run in 8.11 succeeding. Fall back to B if that run cannot be scheduled. This document does not change `docs/ROADMAP.md`.
+Recommendation: A. The milestone decision to accept the size of that work for v0.3.0 is flagged here for the maintainer before any backend issue starts. This document does not change `docs/ROADMAP.md`.
 
 ### 8.11 Fixture and Local Procedure (Observed)
 
@@ -1507,4 +1541,128 @@ print("normalized frames differing", int((d > 0).sum()), "max", float(d.max()))
 
 CUDA toolchain smoke check (scratch crate, not committed): `candle-core = "=0.11.1"` with feature `cuda`, `cargo run --release` with `/usr/local/cuda/bin` (nvcc 13.0.88) on `PATH`. The program creates a `64 x 2688` by `2688 x 1856` BF16 matmul and an `exp` on `Device::new_cuda(0)`. It built and ran. The printed BF16-versus-F32 difference only confirms execution and is not an accuracy figure.
 
-Next step for option A (not run): download the pinned weights, verify the LFS sha256, load with `AutoModelForMultimodalLM.from_pretrained(..., revision=REV, dtype=torch.bfloat16)` on CUDA, run `generate(**inputs, do_sample=False, num_beams=1, max_new_tokens=512, output_logits=True)` on the fixture, and record the generated ids, the top-2 margin at each position, and the smallest speaker-probability distance to 0.5, with `torch` and CUDA versions.
+The upstream BF16 reference run that followed this probe is in 8.12.
+
+### 8.12 Upstream BF16 Greedy Reference (Observed)
+
+This run produced the reference in 8.6. It ran once, on 2026-11-30, independently of any repository code (repository base `7d44066`).
+
+| Item | Value |
+| --- | --- |
+| Hardware | NVIDIA GB10, aarch64, 121 GiB memory shared by CPU and GPU, driver 580.178.04, compute capability 12.1 |
+| Software | Python 3.12.3 (uv venv), `torch` 2.9.1+cu130 (CUDA 13.0), `transformers` 5.24.1, `safetensors` 0.8.0, `accelerate` 1.13.0, `huggingface_hub` 2.5.0, `tokenizers` 0.23.3, `numpy` 2.5.5, `soundfile` 0.14.0. `causal_conv1d` and `mamba_ssm` not installed. |
+| Checkpoint | Revision `c17667641642c4265ff2b7037dd101b7d4567634`, all files in one local directory named after the revision, loaded with `local_files_only=True`. `model.safetensors` size 67496013734 bytes, sha256 `03142dde5176c1d4df21ee829642745a1d670ea4d79e1a4684c64d53195acff2` (recomputed locally after the run). |
+| Fixture | `sample1.flac` from 8.11 in the same directory. The script asserts the decoded PCM16 sha256 and the prompt length of 223. |
+| Placement | `device_map="cuda"`, `dtype=torch.bfloat16`. No CPU or disk offload, no quantization. The audio model and projector are held in F32 by upstream (8.3). |
+| Decode | `generate(do_sample=False, num_beams=1, max_new_tokens=512, output_logits=True, return_dict_in_generate=True)` under `torch.inference_mode()` |
+| Outcome | Exit status 0. 223 prompt ids, 53 generated ids ending with 11, smallest top-2 margin 1.0. No model process remained afterwards. |
+
+`torch` 2.9.1 prints a warning that its CUDA build covers compute capability 8.0 to 12.0 and the GB10 reports 12.1. The run completed regardless. Upstream also logged that `causal_conv1d` and `mamba_ssm` were missing and that it used its reference PyTorch implementations for the convolution, the chunked scan, and the recurrent update.
+
+Weight reading. Only the path by which bytes reach the GPU was changed, for the memory reason in 8.9:
+
+- `HF_DEACTIVATE_ASYNC_LOAD=1` makes Transformers load tensors sequentially.
+- The script evicts `model.safetensors` from the page cache with `posix_fadvise(POSIX_FADV_DONTNEED)` before loading.
+- `torch.cuda.set_per_process_memory_fraction(0.68)` caps the CUDA caching allocator.
+- A process-local patch of the `safe_open` callable that `transformers.modeling_utils` uses switches the backend from `mmap` to `pread` for this one file. `pread` is a reading backend that `safetensors` 0.8.0 provides. Tensor bytes, dtypes, and the model code are unchanged.
+
+Command, from the checkpoint directory with the venv active (`--preflight` validates the processor and fixture without loading weights):
+
+```bash
+python run_reference_pread.py --preflight
+HF_DEACTIVATE_ASYNC_LOAD=1 python run_reference_pread.py 2>&1 | tee reference-pread.log
+```
+
+The script writes `reference.json` atomically. Its `weights_sha256` field is a constant copied from the Hub metadata, not computed by the script. The size check in the script and the local recomputation above are the evidence that the loaded file is the pinned one.
+
+`run_reference_pread.py` (sha256 `1d3ba47de41ca3855bdc3ba9b9cd522fef3b8fcaf30a1ec243dcba2ef039760f`):
+
+```python
+import argparse
+import gc
+import os
+from unittest.mock import patch
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+import torch
+import transformers
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--preflight", action="store_true")
+args = parser.parse_args()
+root = Path(__file__).resolve().parent
+pcm, rate = sf.read(root / "sample1.flac", dtype="int16")
+assert rate == 16000 and pcm.ndim == 1
+pcm_hash = hashlib.sha256(pcm.astype("<i2", copy=False).tobytes()).hexdigest()
+assert pcm_hash == "54b27daf4b344789d4eedf99be00f2b861b5f235a110df38a53171c31052850a"
+processor = transformers.AutoProcessor.from_pretrained(root, local_files_only=True)
+inputs = processor.apply_transcription_request([pcm.astype(np.float32) / 32768.0])
+assert inputs["input_ids"].shape[-1] == 223
+if args.preflight:
+    print("Pinned processor and fixture validated; prompt length 223")
+    raise SystemExit
+assert (root / "model.safetensors").stat().st_size == 67496013734
+assert torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+with Path("/proc/meminfo").open() as meminfo:
+    available_kib = next(int(line.split()[1]) for line in meminfo if line.startswith("MemAvailable:"))
+if available_kib < 80 * 1024**2:
+    raise SystemExit("Reference requires 80 GiB available on the GB10")
+from transformers import modeling_utils
+
+weights = root / "model.safetensors"
+with weights.open("rb") as f:
+    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+torch.cuda.set_per_process_memory_fraction(0.68, device=0)
+safe_open = modeling_utils.safe_open
+
+def open_checkpoint(filename, *args, **kwargs):
+    if Path(filename).resolve() == weights and kwargs.get("backend") == "mmap":
+        kwargs["backend"] = "pread"
+    return safe_open(filename, *args, **kwargs)
+
+with patch.object(modeling_utils, "safe_open", open_checkpoint):
+    model = transformers.AutoModelForMultimodalLM.from_pretrained(
+        root, local_files_only=True, dtype=torch.bfloat16, device_map="cuda",
+    ).eval()
+gc.collect()
+torch.cuda.empty_cache()
+print("Checkpoint loaded with pread; starting greedy decode", flush=True)
+inputs = inputs.to("cuda")
+with torch.inference_mode():
+    decoded = model.generate(
+        **inputs, do_sample=False, num_beams=1, max_new_tokens=512,
+        output_logits=True, return_dict_in_generate=True,
+    )
+tokens = decoded.sequences[0, inputs["input_ids"].shape[-1]:].tolist()
+assert tokens and tokens[-1] == 11, f"Expected EOS 11, got {tokens[-1:]}"
+margins = []
+for step in decoded.logits:
+    pair = step[0].float().topk(2).values.tolist()
+    margins.append(pair[0] - pair[1])
+result = {
+    "model": "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
+    "revision": root.name,
+    "weights_sha256": "03142dde5176c1d4df21ee829642745a1d670ea4d79e1a4684c64d53195acff2",
+    "fixture_pcm16_sha256": pcm_hash,
+    "device": torch.cuda.get_device_name(),
+    "dtype": "bfloat16",
+    "weight_reader": "safetensors pread, sequential, CUDA-only placement",
+    "torch": torch.__version__,
+    "cuda": torch.version.cuda,
+    "transformers": transformers.__version__,
+    "prompt_ids": inputs["input_ids"][0].tolist(),
+    "generated_ids": tokens,
+    "transcript": processor.tokenizer.decode(tokens, skip_special_tokens=True),
+    "top_two_logit_margins": margins,
+}
+output = root / "reference.json.partial"
+output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+output.replace(root / "reference.json")
+print(result["transcript"])
+```
+
+Output files (not committed): `reference.json` (sha256 `d8be00ea60c44ee14a60b32b994e9a1bb4beb9c8523a144ef2db7d6e0c19ccdb`) and `reference-pread.log`. The ids and margins in 8.6 are copied from `reference.json`.
