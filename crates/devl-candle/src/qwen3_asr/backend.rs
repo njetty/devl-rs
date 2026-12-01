@@ -59,10 +59,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use candle_core::{DType, Device, Tensor};
-use devl_core::{BatchResult, DevlBackend, StepOutput, TokenId, VerifyOutput, VerifyRow};
+use devl_core::{
+    BatchResult, DecodeRow, DevlBackend, StepOutput, TokenId, VerifyOutput, VerifyRow,
+};
 
 use super::config::STOP_TOKEN_IDS;
-use super::decoder::{Qwen3AsrDecoder, VerifyInput, argmax_rows};
+use super::decoder::{AppendInput, Qwen3AsrDecoder, argmax_rows};
 use super::encoder::Qwen3AsrAudioEncoder;
 use super::frontend::{HOP_LENGTH, MAX_SAMPLES, prepare_pcm, samples_to_finalize_frame};
 use super::kv_cache::Qwen3AsrKvCache;
@@ -274,8 +276,8 @@ impl Qwen3AsrDecodeState {
     }
 }
 
-const MAX_VERIFY_BATCH_ROWS: usize = 8;
-const VERIFY_WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_BATCH_ROWS: usize = 8;
+const BATCH_WORKSPACE_BYTES: usize = 256 * 1024 * 1024;
 
 static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -283,8 +285,9 @@ static NEXT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// All methods take `&self`, so one loaded backend can be shared through an `Arc`.
 ///
-/// A session batch size greater than one opts into batched verification on CPU `f32`,
-/// subject to the padded workspace budget. Batch shapes can change rounding near ties.
+/// A session batch size greater than one opts into batched verification and resumed decode
+/// on CPU `f32`, subject to the padded workspace budget. Batch shapes can change rounding
+/// near ties.
 /// Use the scalar session methods or a batch size of one for scalar numerical behavior.
 pub struct Qwen3AsrBackend {
     id: u64,
@@ -422,7 +425,7 @@ impl Qwen3AsrBackend {
         &self,
         encoding: &'a Qwen3AsrAudioEncoding,
         draft: &[TokenId],
-    ) -> Result<VerifyInput<'a>, Qwen3AsrError> {
+    ) -> Result<AppendInput<'a>, Qwen3AsrError> {
         self.check_encoding(encoding)?;
         let mut parts = Vec::with_capacity(3);
         if let Some(tail) = &encoding.tail {
@@ -432,7 +435,7 @@ impl Qwen3AsrBackend {
         if draft.len() > 1 {
             parts.push(self.decoder.embed_tokens(&draft[..draft.len() - 1])?);
         }
-        Ok(VerifyInput {
+        Ok(AppendInput {
             prefix: &encoding.prefix_kv,
             embeds: Tensor::cat(&parts, 0)?,
             logit_rows: draft.len().max(1),
@@ -463,6 +466,76 @@ impl Qwen3AsrBackend {
             argmax_tokens,
             logits,
         })
+    }
+
+    // Each candidate supplies its cached, appended, and projected row lengths.
+    fn batch_prefix(
+        &self,
+        shapes: impl IntoIterator<Item = Option<(usize, usize, usize)>>,
+    ) -> usize {
+        // The ragged RoPE and attention path is enabled only on CPU f32.
+        if !self.decoder.device().is_cpu() || self.decoder.dtype() != DType::F32 {
+            return 0;
+        }
+        let cfg = self.decoder.config();
+        // Estimate working storage in f32 elements, including accumulated row KV,
+        // packed/expanded KV, attention scores/probabilities, and head output/readback.
+        let kv = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
+        let q = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
+        let cache_width = kv
+            .saturating_mul(cfg.num_hidden_layers)
+            .saturating_mul(2)
+            .saturating_add(kv.saturating_mul(8))
+            .saturating_add(q.saturating_mul(4));
+        let attention_width = cfg.num_attention_heads.saturating_mul(4).saturating_add(1);
+        let activation_width = cfg
+            .hidden_size
+            .saturating_add(cfg.intermediate_size)
+            .saturating_add(q)
+            .saturating_mul(8);
+        let (mut prefix, mut append, mut logit_rows) = (0, 0, 0usize);
+        let mut accepted = 0;
+        for shape in shapes.into_iter().take(MAX_BATCH_ROWS) {
+            let Some((cached, appended, projected)) = shape else {
+                break;
+            };
+            prefix = prefix.max(cached);
+            append = append.max(appended);
+            logit_rows = logit_rows.saturating_add(projected);
+            let positions = prefix.saturating_add(append);
+            let elements = positions
+                .saturating_mul(cache_width)
+                .saturating_add(
+                    append.saturating_mul(
+                        positions
+                            .saturating_mul(attention_width)
+                            .saturating_add(activation_width),
+                    ),
+                )
+                .saturating_mul(accepted + 1)
+                .saturating_add(logit_rows.saturating_mul(cfg.vocab_size).saturating_mul(3));
+            if elements > BATCH_WORKSPACE_BYTES / size_of::<f32>() {
+                break;
+            }
+            accepted += 1;
+        }
+        accepted
+    }
+
+    fn finish_step(
+        &self,
+        kv: &mut Qwen3AsrDecodeState,
+        cache: Qwen3AsrKvCache,
+        logits: &Tensor,
+    ) -> Result<StepOutput, Qwen3AsrError> {
+        let token = argmax_rows(logits)?[0];
+        let logits = self
+            .config
+            .return_logits
+            .then(|| logits.squeeze(0)?.to_vec1::<f32>())
+            .transpose()?;
+        kv.cache = cache;
+        Ok(StepOutput { token, logits })
     }
 
     /// Longest prefix of the prior's final windows that may be reused for `pcm`.
@@ -656,28 +729,8 @@ impl DevlBackend for Qwen3AsrBackend {
         &self,
         rows: &[VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
     ) -> usize {
-        // The ragged RoPE and attention path is enabled only on CPU f32.
-        if !self.decoder.device().is_cpu() || self.decoder.dtype() != DType::F32 {
-            return 0;
-        }
         let cfg = self.decoder.config();
-        // Estimate working storage in f32 elements, including accumulated row KV,
-        // packed/expanded KV, attention scores/probabilities, and head output/readback.
-        let kv = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
-        let q = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
-        let cache_width = kv
-            .saturating_mul(cfg.num_hidden_layers)
-            .saturating_mul(2)
-            .saturating_add(kv.saturating_mul(8))
-            .saturating_add(q.saturating_mul(4));
-        let attention_width = cfg.num_attention_heads.saturating_mul(4).saturating_add(1);
-        let activation_width = cfg
-            .hidden_size
-            .saturating_add(cfg.intermediate_size)
-            .saturating_add(q)
-            .saturating_mul(8);
-        let (mut prefix, mut append, mut logit_rows) = (0, 0, 0usize);
-        for (i, row) in rows.iter().take(MAX_VERIFY_BATCH_ROWS).enumerate() {
+        self.batch_prefix(rows.iter().map(|row| {
             let k = row.draft.len().max(1);
             let cached = row.encoding.prefix_kv.len();
             let total = self
@@ -689,28 +742,10 @@ impl DevlBackend for Qwen3AsrBackend {
                     .iter()
                     .any(|&id| id as usize >= cfg.vocab_size)
             {
-                return i;
+                return None;
             }
-            prefix = prefix.max(cached);
-            append = append.max(total - cached);
-            logit_rows = logit_rows.saturating_add(k);
-            let positions = prefix.saturating_add(append);
-            let elements = positions
-                .saturating_mul(cache_width)
-                .saturating_add(
-                    append.saturating_mul(
-                        positions
-                            .saturating_mul(attention_width)
-                            .saturating_add(activation_width),
-                    ),
-                )
-                .saturating_mul(i + 1)
-                .saturating_add(logit_rows.saturating_mul(cfg.vocab_size).saturating_mul(3));
-            if elements > VERIFY_WORKSPACE_BYTES / size_of::<f32>() {
-                return i;
-            }
-        }
-        rows.len().min(MAX_VERIFY_BATCH_ROWS)
+            Some((cached, total - cached, k))
+        }))
     }
 
     fn verify_batch(
@@ -727,7 +762,7 @@ impl DevlBackend for Qwen3AsrBackend {
             .iter()
             .map(|row| self.verify_input(row.encoding, row.draft))
             .collect::<Result<Vec<_>, _>>()?;
-        let outputs = self.decoder.prefill_batch(&inputs)?;
+        let outputs = self.decoder.append_batch(&inputs)?;
         Ok(rows
             .iter_mut()
             .zip(outputs)
@@ -757,13 +792,49 @@ impl DevlBackend for Qwen3AsrBackend {
         self.check_state(encoding, kv)?;
         let mut next = kv.cache.fork();
         let logits = self.decoder.step_logits(input_token, &mut next)?;
-        let token = argmax_rows(&logits.unsqueeze(0)?)?[0];
-        let logits = self
-            .config
-            .return_logits
-            .then(|| logits.to_vec1::<f32>())
-            .transpose()?;
-        kv.cache = next;
-        Ok(StepOutput { token, logits })
+        self.finish_step(kv, next, &logits.unsqueeze(0)?)
+    }
+
+    fn decode_batch_prefix(
+        &self,
+        rows: &[DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        let cfg = self.decoder.config();
+        self.batch_prefix(rows.iter().map(|row| {
+            let cached = row.kv.cache.len();
+            (cached != 0
+                && cached < cfg.max_position_embeddings
+                && (row.input_token as usize) < cfg.vocab_size
+                && self.check_state(row.encoding, row.kv).is_ok())
+            .then_some((cached, 1, 1))
+        }))
+    }
+
+    fn decode_batch(
+        &self,
+        rows: &mut [DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<StepOutput, Self::Error> {
+        if rows.len() < 2 || self.decode_batch_prefix(rows) != rows.len() {
+            return Ok(rows
+                .iter_mut()
+                .map(|row| self.decode_step(row.encoding, row.kv, row.input_token))
+                .collect());
+        }
+        let inputs = rows
+            .iter()
+            .map(|row| {
+                Ok(AppendInput {
+                    prefix: &row.kv.cache,
+                    embeds: self.decoder.embed_tokens(&[row.input_token])?,
+                    logit_rows: 1,
+                })
+            })
+            .collect::<Result<Vec<_>, Qwen3AsrError>>()?;
+        let outputs = self.decoder.append_batch(&inputs)?;
+        Ok(rows
+            .iter_mut()
+            .zip(outputs)
+            .map(|(row, (logits, cache))| self.finish_step(row.kv, cache, &logits))
+            .collect())
     }
 }
