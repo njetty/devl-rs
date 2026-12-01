@@ -11,6 +11,7 @@
 )]
 
 pub mod backend;
+pub mod replay;
 pub mod scheduler;
 pub mod session;
 
@@ -20,6 +21,7 @@ pub mod mock;
 pub use backend::{
     BatchResult, DecodeRow, DevlBackend, StepOutput, TokenId, VerifyOutput, VerifyRow,
 };
+pub use replay::{ReplayError, ReplayHistory};
 pub use scheduler::{
     BatchJobStatus, BatchScheduler, BatchSchedulerConfig, BatchSubmitError, JobPermit, JobPriority,
     PriorityScheduler, ScheduledJob, SchedulerConfig, StreamId,

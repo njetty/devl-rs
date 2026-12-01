@@ -35,7 +35,7 @@ DEVL converts offline speech recognition models into low-latency streaming recog
   - Zero ML runtime dependencies (no `candle`, `ort`, `tch`, or BLAS bindings).
   - Zero networking, HTTP, WebSocket, or async runtime dependencies (no `tokio`, `axum`, `hyper`, or `tonic`).
   - Minimal dependency surface (`std` plus `thiserror` for structured error types).
-  - Owns the `DevlBackend` trait, core token/verification types, `DevlSession` state machine, exact verification/rollback/resume protocol (used for both checkpoints and final commits), `PriorityScheduler`, and a deterministic `MockBackend` (compiled under `#[cfg(any(test, feature = "test-utils"))]`, gated by feature `test-utils`).
+  - Owns the `DevlBackend` trait, core token/verification types, the backend-agnostic replay state history (`ReplayHistory`, 8.7), `DevlSession` state machine, exact verification/rollback/resume protocol (used for both checkpoints and final commits), `PriorityScheduler`, and a deterministic `MockBackend` (compiled under `#[cfg(any(test, feature = "test-utils"))]`, gated by feature `test-utils`).
 - **`crates/devl-candle`**:
   - Depends on `devl-core`, `candle-core`, `candle-nn`, and `candle-transformers`, with optional `metal` and `cuda` feature flags.
   - Owns model loading, deterministic audio feature extraction, device placement, KV-cache management/truncation, and the `DevlBackend` implementation for local Whisper inference.
@@ -1406,6 +1406,18 @@ A state snapshot per generated token would cost about 46 MiB per token. The pape
 2. `rollback_kv(kv, m)` truncates the attention KV to `P + m`, restores the snapshot, and replays positions `0..m` from the cached rows through the convolution and the recurrent update. It then drops cached rows from `m` on.
 3. `decode_step` runs one token through all 52 blocks with the recurrent update and appends that token's rows.
 4. `KvCache` owns the snapshot, the cached rows, and the attention KV. This is the "ReplaySSM state history" already named in the `KvCache` documentation (Section 2).
+
+**Implemented in `devl-core`: `ReplayHistory<S, I>`** (`crates/devl-core/src/replay.rs`). The bookkeeping of steps 1 to 3 is model independent and lives in `devl-core`. The backend owns the state type `S` (the Mamba-2 recurrent and convolution states) and the input type `I` (the cached rows of one position), and supplies every transition and replay as a closure. `devl-core` never runs model code. The attention KV stays outside the history and is truncated by the backend as before. No trait changed.
+
+- Indexing: positions count generated tokens after `P`, as `accepted_len` in `rollback_kv` does. Input `i` takes the state from length `i` to `i + 1`.
+- Construction: `new(state_at_P, capacity)` sets the checkpoint and the current state to the snapshot at `P`.
+- Appending: `advance` (one position, used by `decode_step`) and `extend(count, ..)` (one call for `count` positions, used by `verify_draft`). The closure gets the current state and returns the next state and the recorded inputs.
+- Rollback: `rollback(m, replay)` with `floor <= m <= len`. The closure receives a copy of the checkpoint and the inputs of positions `floor..m` and replays them, after which the inputs from `m` on are dropped. `m == len` is a no-op, and `m == floor` copies the checkpoint without calling the closure. Positions after `m` can be appended again with different inputs, so repeated rollbacks and branches are supported.
+- Bounds: at most `capacity` inputs are retained. An append that would exceed it fails with `CapacityExceeded` before the backend closure runs. Inputs are never evicted implicitly, so a rollback that was legal stays legal. `fold(m, replay)` is the only operation that raises the floor: it replays positions below `m` into a new checkpoint and releases their inputs, after which rollback below `m` fails with `BelowFloor`. Rolling forward past `len` fails with `BeyondEnd`. A capacity of `SessionConfig::max_tokens` covers one DEVL pass.
+- Reset: `rewind()` returns to the checkpoint and cannot fail. `reset(state)` starts over at length `0` and keeps the capacity.
+- Failure: every operation either completes or leaves the state, the checkpoint, the floor, and the inputs unchanged. Bounds are checked first, replay runs on a copy, and the copy replaces the current state only after the closure returns `Ok`. Closure errors are returned as `ReplayError::Transition`. A multi-position transition that returns the wrong number of inputs fails with `InputCountMismatch`.
+
+Covered by unit tests in `replay.rs` and by `crates/devl-core/tests/replay_history.rs`, which drives a deterministic toy recurrent backend whose `KvCache` is a `ReplayHistory` through `verify_draft`, `rollback_kv`, `decode_step`, and `DevlSession`, and compares with offline greedy decoding for zero, partial, and full acceptance, empty drafts, repeated rollback with stale-branch removal, and reset. These are protocol tests in exact integer arithmetic. They say nothing about floating-point replay order in a real Mamba-2 backend, which is discussed below.
 
 Exactness. In exact arithmetic, a restored state equals the offline state after the same accepted tokens, so the argument of Section 3 carries over. In floating point it does not hold bit for bit:
 
