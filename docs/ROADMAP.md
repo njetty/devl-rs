@@ -57,7 +57,7 @@ Released on crates.io as [`devl-core` 0.2.0](https://crates.io/crates/devl-core/
 
 ## v0.3.0 — Batched Execution, Model Expansion & Ecosystem
 
-Scale concurrent inference throughput and broaden backend architecture coverage.
+Released on crates.io as [`devl-core` 0.3.0](https://crates.io/crates/devl-core/0.3.0), [`devl-candle` 0.3.0](https://crates.io/crates/devl-candle/0.3.0), and [`devl` 0.3.0](https://crates.io/crates/devl/0.3.0). This release adds opt-in batching, the Nemotron 3.5 Transcribe library backend with replay rollback, and coordinator telemetry. The server is distributed from the [`v0.3.0` source tag](https://github.com/njetty/devl-rs/tree/v0.3.0).
 
 ### Dynamic Batching
 
@@ -65,7 +65,7 @@ Scale concurrent inference throughput and broaden backend architecture coverage.
 
 ### Additional Model Families & State Architectures
 
-- Support for additional offline ASR model families under `DevlBackend`.
+- Nemotron 3.5 Transcribe under `DevlBackend` for single-chunk audio, validated on the pinned BF16 CUDA fixture.
 - `ReplaySSM` state-history rollback support for state-space and hybrid-attention decoders alongside transformer KV caches.
 
 ### Ecosystem Polish
