@@ -36,7 +36,7 @@ Offline speech recognition models typically achieve lower error rates than strea
 | :--- | :--- | :--- |
 | `devl` | Top-level facade re-exporting `devl-core` (`devl::*`, `devl::core`) and optional backends (`devl::candle`). | `candle`, `metal`, `cuda`, `test-utils` |
 | `devl-core` | Runtime- and transport-agnostic core crate (zero ML or networking dependencies). Owns `DevlBackend`, `DevlSession`, single-pass verification and KV rollback, `PriorityScheduler`, and `MockBackend`. | `test-utils` |
-| `devl-candle` | Local inference backend over `candle-core`, `candle-nn`, and `candle-transformers` for Whisper and Qwen3-ASR, and on `main` (unreleased) Nemotron 3.5 Transcribe. | `metal`, `cuda` |
+| `devl-candle` | Local inference backend over `candle-core`, `candle-nn`, and `candle-transformers` for Whisper, Qwen3-ASR, and Nemotron 3.5 Transcribe. | `metal`, `cuda` |
 | `devl-server` | Streaming contract, session coordinator, HTTP and WebSocket adapters, and a local server binary. Source-distributed, not on crates.io. | `mock` (default), `candle` |
 
 See [docs/ARCHITECTURE.md](https://github.com/njetty/devl-rs/blob/main/docs/ARCHITECTURE.md) for trait signatures, exactness invariants, session states, and scheduler preemption rules, and [docs/ROADMAP.md](https://github.com/njetty/devl-rs/blob/main/docs/ROADMAP.md) for the multi-release plan.
@@ -47,11 +47,11 @@ See [docs/ARCHITECTURE.md](https://github.com/njetty/devl-rs/blob/main/docs/ARCH
 
 | Path | What it contains | How to get it |
 | :--- | :--- | :--- |
-| crates.io `0.2.0` | `devl-core`, `devl-candle` (Whisper, Qwen3-ASR), `devl` | `devl = "0.2.0"` |
-| Release tag `v0.2.0` | The same crates plus `devl-server` (mock, Whisper, Qwen3-ASR backends; no batching, no observer) | `git clone --branch v0.2.0`, see [Local server](#local-server) |
-| `main` (unreleased) | Additionally: opt-in batched execution in `devl-core` and `devl-server`, `ReplayHistory`, the coordinator observer, and the Nemotron 3.5 Transcribe backend in `devl-candle` | Git dependency or checkout pinned to a commit |
+| crates.io `0.3.0` | `devl-core` (including batch execution, `BatchScheduler`, and `ReplayHistory`), `devl-candle` (Whisper, Qwen3-ASR with CPU `f32` batching, Nemotron 3.5 Transcribe), `devl` | `devl = "0.3.0"` |
+| Release tag `v0.3.0` | The same crates plus `devl-server` (mock, Whisper, Qwen3-ASR backends; opt-in batching; coordinator observer) | `git clone --branch v0.3.0`, see [Local server](#local-server) |
+| `main` | Changes merged after `v0.3.0`, if any; APIs can change before the next release | Git dependency or checkout pinned to a commit |
 
-Unreleased APIs can change before the next release. Depend on the top-level
+Depend on the top-level
 `devl` facade crate (optionally enabling `candle`, `metal`, `cuda`, or
 `test-utils`), or depend directly on `devl-core` when implementing a custom
 inference backend:
@@ -59,15 +59,15 @@ inference backend:
 ```toml
 # Facade crate (core only by default)
 [dependencies]
-devl = "0.2.0"
+devl = "0.3.0"
 
 # Facade crate with Candle backend (or features = ["metal"] / ["cuda"])
-# devl = { version = "0.2.0", features = ["candle"] }
+# devl = { version = "0.3.0", features = ["candle"] }
 
 # Core protocol only (zero ML dependencies)
-# devl-core = "0.2.0"
+# devl-core = "0.3.0"
 
-# Unreleased features from main, pinned to a commit
+# Unreleased changes from main, pinned to a commit
 # devl = { git = "https://github.com/njetty/devl-rs", rev = "<commit>", features = ["candle"] }
 ```
 
@@ -85,7 +85,7 @@ run.
 | :--- | :--- | :--- | :--- |
 | Whisper | Hugging Face Whisper layout; `openai/whisper-tiny.en` was measured | CPU, F32 (see [Measured Whisper TTFS](#measured-whisper-ttfs)) | Up to 30 s per utterance. `--features metal` is compile-checked in CI. Scalar execution only. |
 | Qwen3-ASR | `Qwen/Qwen3-ASR-1.7B` at the pinned revision only | CPU, F32, greedy parity on five clips | Up to 120 s by default. Batched execution on CPU F32 only; real-checkpoint batched parity is not measured. |
-| Nemotron 3.5 Transcribe (`main` only) | `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` at revision `c176676` only | CUDA (GB10), BF16 language model and F32 audio model, one fixture | Single chunk, at most 639999 samples (just under 40 s). Scalar only. Not routed through `devl-server`. See [Nemotron 3.5 Transcribe](#nemotron-35-transcribe). |
+| Nemotron 3.5 Transcribe | `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` at revision `c176676` only | CUDA (GB10), BF16 language model and F32 audio model, one fixture | Single chunk, at most 639999 samples (just under 40 s). Scalar only. Not routed through `devl-server`. See [Nemotron 3.5 Transcribe](#nemotron-35-transcribe). |
 
 Model weights, audio fixtures, and reference outputs are never committed or
 packaged. Tests that need them are opt-in and skip or are `#[ignore]`d without
@@ -193,9 +193,9 @@ rate. A parity mismatch produces the JSON report and a nonzero exit status.
 `devl_candle::nemotron_transcribe::NemotronTranscribeBackend` (also
 `devl::candle::nemotron_transcribe` with the `candle` feature) implements
 `DevlBackend` for `nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` with replay
-rollback of the Mamba-2 decoder state. It is on `main` only, not in the `0.2.0`
-crates, and it is a library backend: `devl-server` does not route to it and it
-has no batched path.
+rollback of the Mamba-2 decoder state. It is available from `devl-candle`
+0.3.0. It is a library backend: `devl-server` does not route to it and it has
+no batched path.
 
 - **Checkpoint:** revision `c17667641642c4265ff2b7037dd101b7d4567634` only, a
   directory with its `config.json` and the single 67496013734-byte
@@ -270,19 +270,19 @@ DEVL_NEMOTRON_CKPT=/path/to/checkpoint cargo test -p devl-candle --release --fea
 
 ## Local server
 
-`devl-server` (in `crates/devl-server`) is distributed as source for v0.2.0.
+`devl-server` (in `crates/devl-server`) is distributed as source for v0.3.0.
 It is not published to crates.io (`publish = false`); `devl-core`, `devl-candle`,
 and `devl` are the published crates. Run it from a checkout of the release tag:
 
 ```bash
-git clone --branch v0.2.0 https://github.com/njetty/devl-rs.git
+git clone --branch v0.3.0 https://github.com/njetty/devl-rs.git
 cd devl-rs
 cargo run -p devl-server
 ```
 
 `Cargo.lock` is not committed, so dependencies resolve to the newest versions
 allowed by the manifests when you build. Use `cargo install --git
-https://github.com/njetty/devl-rs --tag v0.2.0 devl-server` to install the
+https://github.com/njetty/devl-rs --tag v0.3.0 devl-server` to install the
 binary instead; `--locked` is not usable. `devl-server` serves the streaming
 contract in [docs/SERVER_CONTRACT.md](https://github.com/njetty/devl-rs/blob/main/docs/SERVER_CONTRACT.md)
 over HTTP and WebSocket from one process. Both listeners share one
@@ -291,10 +291,8 @@ local development and smoke-test server: no TLS, authentication, or rate
 limiting, and no hosted deployment or availability guarantee.
 
 The `--max-batch-size` and `--batch-wait-ms` options, the `observer_log` and
-`batch_load` examples, and the observer API are on `main` after `v0.2.0`.
-Run them from a `main` checkout (or `cargo install --git
-https://github.com/njetty/devl-rs --rev <commit> devl-server`). The examples
-do not exist at the `v0.2.0` tag, and its binary rejects the two options.
+`batch_load` examples, and the observer API are new in `v0.3.0`. They do not
+exist at the `v0.2.0` tag, and the `v0.2.0` binary rejects the two options.
 
 ### Quick start with the mock backend
 
@@ -359,7 +357,7 @@ path was checked only on the clips listed in the pull request that added it.
 | `--http`, `--ws` | `127.0.0.1:8080`, `127.0.0.1:8081` | Listen addresses; `off` disables a listener. |
 | `--workers`, `--max-streams` | 2, 8 | Inference workers and simultaneous streams. Extra streams get an `internal` error ("stream limit reached"); HTTP answers 503. |
 | `--draft-cadence-ms` | 2000 | Audio between checkpoint drafts. |
-| `--max-batch-size`, `--batch-wait-ms` | 1, 0 | Opt-in batched inference (`main` only): rows per model call (1 keeps scalar execution) and the maximum draft collection delay. Batched Qwen3-ASR execution is CPU `f32` only; see `docs/SERVER_CONTRACT.md`, Batching. |
+| `--max-batch-size`, `--batch-wait-ms` | 1, 0 | Opt-in batched inference (since `v0.3.0`): rows per model call (1 keeps scalar execution) and the maximum draft collection delay. Batched Qwen3-ASR execution is CPU `f32` only; see `docs/SERVER_CONTRACT.md`, Batching. |
 
 ### Opt-in batching
 
@@ -679,7 +677,7 @@ prepared in the fixture directory at measurement time.
 - **Implemented:** Local Whisper inference over Candle, deterministic mel extraction, per-layer KV-cache truncation, and local streaming examples.
 - **Implemented (`v0.2.0`):** Qwen3-ASR over Candle. The windowed audio encoder, decoder, and `DevlBackend` integration with reusable audio windows and prefix KV are implemented. Exact greedy token parity with the pinned upstream checkpoint is validated locally on five clips (`f32`, CPU), see `docs/ARCHITECTURE.md` Section 6.16 for scope and limits.
 - **Implemented (`v0.2.0`, source-distributed):** `devl-server`. The transport-neutral streaming contract, per-stream state machine, and the session coordinator that drives per-stream sessions through `PriorityScheduler` and WebSocket and HTTP streaming adapters over that coordinator are implemented (see `docs/SERVER_CONTRACT.md`). Pluggable per-stream VAD/endpointing hooks with a deterministic reference policy are implemented. A local `devl-server` binary selects the mock, Whisper, or Qwen3-ASR backend, and CI plus opt-in real-model smoke tests exercise both transports (see Local server). Hosted deployment, TLS, and authentication are not implemented.
-- **On `main`, unreleased:** opt-in batched execution (`devl-core` batch scheduler and stage API, batched Qwen3-ASR verification and decode on CPU `f32`, `--max-batch-size` and `--batch-wait-ms` in `devl-server`), `ReplayHistory`, the opt-in coordinator observer, and the scalar Nemotron 3.5 Transcribe backend (see [Nemotron 3.5 Transcribe](#nemotron-35-transcribe)). Nemotron server routing and batching are not implemented.
+- **Implemented (`v0.3.0`):** opt-in batched execution (`devl-core` batch execution, `BatchScheduler`, and stage API; batched Qwen3-ASR verification and decode on CPU `f32`; `--max-batch-size` and `--batch-wait-ms` in `devl-server`), `ReplayHistory`, the opt-in coordinator observer, and the scalar Nemotron 3.5 Transcribe backend (see [Nemotron 3.5 Transcribe](#nemotron-35-transcribe)). Real-checkpoint batched parity is not measured. Nemotron server routing and batching are not implemented.
 
 ## Contributing
 
