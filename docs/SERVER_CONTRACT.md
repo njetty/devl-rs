@@ -148,7 +148,7 @@ Checkpoint cadence matters because encoding and verification run before the firs
 
 ## Coordinator
 
-`Coordinator::new(backend, detokenizer, config)` starts a fixed worker pool over one `PriorityScheduler`. `open_stream` returns a `StreamSession`, the connection-side handle for one stream: `send(&ClientMessage)` runs the contract and the coordinator, and `try_recv_event` / `recv_event_timeout` read `ServerEvent`s. The API is synchronous and std-only; adapters bridge it to their runtime. Scheduling and verification are not reimplemented: drafts run `DevlSession::run_draft_cancellable` with `PriorityScheduler::should_preempt_draft`, finals run `DevlSession::commit`, and job order is `PriorityScheduler::next_job`.
+`Coordinator::new(backend, detokenizer, config)` starts a fixed worker pool over one `PriorityScheduler`. `open_stream` returns a `StreamSession`, the connection-side handle for one stream: `send(&ClientMessage)` runs the contract and the coordinator, and `try_recv_event` / `recv_event_timeout` read `ServerEvent`s. The API is synchronous and std-only; adapters bridge it to their runtime. Scheduling and verification are not reimplemented: drafts run `DevlSession::run_draft_cancellable` with `PriorityScheduler::should_preempt_draft`, finals run `DevlSession::commit`, and job order is `PriorityScheduler::next_job`. Opt-in batching replaces these with the core `BatchScheduler` and stage API; see [Batching](#batching).
 
 - **Isolation.** Each stream owns its `DevlSession`, contract, pending audio, and event queue. Stream ids are assigned by the coordinator.
 - **Final over draft.** `Commit` calls `submit_commit`, which evicts the stream's queued draft and flags its running draft for preemption. A running draft yields at the next step boundary; encoding and verification before the first check are not interruptible.
@@ -157,6 +157,66 @@ Checkpoint cadence matters because encoding and verification run before the firs
 - **Teardown.** Cancel, close, disconnect (dropping the handle), final, error, and shutdown clear pending audio, remove the stream's queued jobs with `PriorityScheduler::cancel_stream`, drop the session (the worker does so if mid-job), and only then free the stream slot. A stream whose job is executing keeps its slot until the worker retires, so open-stream admission bounds queued and running work: with a worker gated on one stream, repeated open, commit, cancel, and reopen cannot grow the queues beyond the cap. An uncancellable running commit can therefore delay slot reuse until it returns. Pending `Partial` events are discarded when a terminal event is queued, and messages sent after the terminal event schedule nothing. Job permits are RAII and release on every path including panics, which fail only the affected stream with `internal`. Scheduler metadata for a stream is dropped when its last draft stops.
 - **Shutdown.** `Coordinator::shutdown` stops admission, fails open streams with `internal`, and joins the workers. `DevlSession::commit` has no preemption hook, so a commit already running finishes and its result is discarded. The same applies to a commit-phase `Cancel`.
 - **Draft errors.** A backend error inside a draft is non-fatal and emits nothing; the commit pass re-runs the work and reports any persistent failure.
+
+## Batching
+
+`CoordinatorConfig::batching` (`BatchingConfig { max_batch_size, draft_wait }`) is disabled by default. With `max_batch_size` 0 or 1 the coordinator uses `PriorityScheduler` and whole scalar passes as described above. The binary exposes the setting as `--max-batch-size` and `--batch-wait-ms`. The wire contract does not change: events, credit, limits, sequencing, cancellation, and error codes are the same with batching enabled.
+
+With `max_batch_size` greater than one:
+
+- **Admission.** `devl-core`'s `BatchScheduler` replaces `PriorityScheduler`. Commits are admitted ahead of drafts in submission order and never wait for collection. Drafts coalesce per stream, are capped by `scheduler.max_concurrent_drafts`, and collect for at most `draft_wait` from the oldest ready draft. A queued commit blocks new draft admission. Queued jobs are bounded by `2 * max_streams` (a full queue fails a commit with `internal` and drops a draft), and admitted passes by `workers * max_batch_size`. All streams share one backend, so every job uses one compatibility key.
+- **Execution.** Each worker is one lane. It takes one admitted batch of one priority, moves each stream's session out of the stream under a short guard, and drives the passes with the core stage API (`DevlSession::begin_draft_pass` and `begin_commit_pass`, `run_pass_step`, `finish_draft_pass` and `finish_commit_pass`). Each `run_pass_step` is one backend call: one verification group, or one resumed decode token per row. Audio encoding runs per row. The backend's `verify_batch_prefix` and `decode_batch_prefix` hooks select the eligible rows, and the remaining rows use the scalar method in the same lane. Prefix selection, rollback, stop tokens, token limits, and promotion are decided in `devl-core` for each row.
+- **Operation boundaries.** At every boundary the lane reads each row's scheduler status and retires rows, then reads the status of the rows it selected again immediately before the call, so a commit or cancellation accepted while retiring rows (including during detokenization) prevents the call. An accepted commit asks every admitted draft to yield. A draft that has not finished verification retires and keeps its prior checkpoint. A verified draft retires with its prefix, which is published as a `Partial` unless stale and is never promoted. A commit therefore waits for at most the in-flight call before drafts leave its lane. A draft also checks before encoding. A commit batch runs to completion, and commits that arrive during it wait for another worker or for that batch to finish.
+- **Isolation.** Each row owns its encoding, working KV cache, capped prior draft, and selected prefix. Rows share only immutable model weights.
+- **Cancellation and teardown.** Cancel, close, disconnect, and shutdown invalidate the stream's admitted row. A row already in a call finishes that call and its result is discarded; a cancelled commit emits nothing after `Cancelled`. A loaned session is returned, or released if the stream ended, before the row's job permit drops, on every path including unwind, and the stream keeps its admission slot until then. A panic inside a lane fails every stream that still owns a row in that lane with `internal`, removes its queued jobs, and drops its pass and session, all before that row's permit drops, so no queued job for the stream can be admitted on another lane and no model call or `Final` follows the failure; other lanes and later streams continue. `Coordinator::shutdown` closes admission, fails open streams, lets in-flight calls return, and joins the workers.
+- **Numerical behavior.** Batched rows can round differently from scalar rows near logit ties (`docs/ARCHITECTURE.md`, Section 7.6). Use a batch size of one when scalar token parity is required. Qwen3-ASR batches only on CPU `f32`, up to 8 rows within its 256 MiB estimated workspace; other devices and dtypes, and Whisper, use the scalar methods. Parity of batched execution with the pinned Qwen3-ASR checkpoint has not been measured; see [Batching load comparison](#batching-load-comparison).
+
+### Batching load comparison
+
+`examples/batch_load.rs` (feature `candle`) runs one workload through a `Coordinator` once per batch size, after one unreported warm-up round per size, and prints latency, throughput, achieved rows per batched call, single-row calls, time inside the backend, final token parity against the first configuration in the run, and provenance. Streams are driven in process through `StreamSession`, the entry point both adapters use. With `--model <dir>` it loads the pinned Qwen3-ASR snapshot; otherwise it builds a synthetic Qwen3-ASR topology with deterministic random weights. Columns: TTFS is the time from sending `Commit` to receiving `Final`; first partial is from `Start` to the first `Partial`; tokens/s counts final tokens over the round's wall time; "scalar verify / decode calls" counts single-row calls through the scalar backend methods, including scalar fallback inside a batched lane.
+
+The results below are synthetic. No Qwen3-ASR checkpoint was available on the measuring host, so batched execution with real weights, its token parity with scalar execution, and its latency remain unmeasured. The synthetic decoder (8 layers, width 512, 4096-token vocabulary) emits no stop token in these runs, so every stream decodes to its 48-token limit; the numbers reflect scheduling and CPU kernel cost for that shape only, not recognition quality or the pinned checkpoint's cost.
+
+Provenance for all three runs: commit `5e42a9b60df0f2a60caa304b371aa0de0e7cd140`; built with `cargo build --release -p devl-server --features candle --example batch_load` and run as `./target/release/examples/batch_load` with the arguments shown; CPU, `f32`; Linux `aarch64` host with 20 logical CPUs (`lscpu`: Cortex-X925 and Cortex-A725 cores); `rustc 1.100.0`; one coordinator worker; 8 streams with audio lengths cycling 3000, 4500, 6000, and 2500 ms; 100 ms frames. The host was shared with other processes (1-minute load average between 4.0 and 6.5 during the runs).
+
+Commit burst, all streams send audio without pacing and commit at once (`--streams 8 --sizes 1,4,8 --rounds 3 --pace 0`). No partials were published; each stream's commit evicts its queued draft, and the scalar rounds show at most one extra verification call from a draft:
+
+| max batch | round | wall s | streams/s | tokens/s | TTFS p50 / p90 / max ms | first partial p50 ms | batched verify calls (rows/call) | batched decode calls (rows/call) | scalar verify / decode calls | model time s | divergent streams |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 0 | 2.65 | 3.02 | 145.2 | 1705 / 2305 / 2645 | none | 0 | 0 | 9 / 376 | 2.64 | 0 |
+| 1 | 1 | 2.59 | 3.09 | 148.2 | 1710 / 2298 / 2590 | none | 0 | 0 | 8 / 376 | 2.59 | 0 |
+| 1 | 2 | 2.59 | 3.09 | 148.2 | 1605 / 2241 / 2591 | none | 0 | 0 | 8 / 376 | 2.59 | 0 |
+| 4 | 0 | 1.82 | 4.40 | 211.2 | 1817 / 1817 / 1818 | none | 2 (4.00) | 94 (4.00) | 0 / 0 | 1.82 | 0 |
+| 4 | 1 | 1.86 | 4.30 | 206.6 | 1858 / 1858 / 1859 | none | 2 (4.00) | 94 (4.00) | 0 / 0 | 1.86 | 0 |
+| 4 | 2 | 1.85 | 4.33 | 207.7 | 1848 / 1848 / 1849 | none | 2 (4.00) | 94 (4.00) | 0 / 0 | 1.85 | 0 |
+| 8 | 0 | 2.16 | 3.71 | 178.1 | 2156 / 2156 / 2156 | none | 1 (8.00) | 47 (8.00) | 0 / 0 | 2.16 | 0 |
+| 8 | 1 | 2.14 | 3.74 | 179.6 | 2138 / 2138 / 2138 | none | 1 (8.00) | 47 (8.00) | 0 / 0 | 2.14 | 0 |
+| 8 | 2 | 2.16 | 3.71 | 178.1 | 2155 / 2155 / 2156 | none | 1 (8.00) | 47 (8.00) | 0 / 0 | 2.15 | 0 |
+
+Real-time paced audio with 1 s draft cadence (`--streams 8 --sizes 1,4,8 --rounds 3 --pace 1 --cadence-ms 1000`):
+
+| max batch | round | wall s | streams/s | tokens/s | TTFS p50 / p90 / max ms | first partial p50 ms | batched verify calls (rows/call) | batched decode calls (rows/call) | scalar verify / decode calls | model time s | divergent streams |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 0 | 6.58 | 1.22 | 58.4 | 596 / 678 / 732 | 2042 | 0 | 0 | 19 / 790 | 5.46 | 0 |
+| 1 | 1 | 6.56 | 1.22 | 58.6 | 554 / 679 / 699 | 2015 | 0 | 0 | 19 / 805 | 5.49 | 0 |
+| 1 | 2 | 6.57 | 1.22 | 58.5 | 556 / 665 / 719 | 1736 | 0 | 0 | 19 / 794 | 5.42 | 0 |
+| 4 | 0 | 6.56 | 1.22 | 58.5 | 645 / 709 / 710 | 2040 | 9 (2.78) | 368 (2.73) | 0 / 22 | 5.55 | 0 |
+| 4 | 1 | 6.54 | 1.22 | 58.7 | 642 / 701 / 712 | 2198 | 9 (2.89) | 355 (2.77) | 0 / 14 | 5.47 | 0 |
+| 4 | 2 | 6.58 | 1.22 | 58.4 | 667 / 705 / 705 | 2215 | 8 (3.00) | 312 (2.87) | 2 / 100 | 5.52 | 0 |
+| 8 | 0 | 6.59 | 1.21 | 58.3 | 668 / 701 / 701 | 2396 | 7 (2.86) | 301 (2.90) | 2 / 111 | 5.51 | 0 |
+| 8 | 1 | 6.55 | 1.22 | 58.6 | 651 / 666 / 693 | 1973 | 7 (4.00) | 271 (3.45) | 2 / 103 | 5.51 | 0 |
+| 8 | 2 | 6.57 | 1.22 | 58.5 | 662 / 746 / 746 | 1781 | 7 (2.86) | 307 (2.87) | 2 / 100 | 5.46 | 0 |
+
+The same paced workload with a 20 ms draft collection delay (`--streams 8 --sizes 4,8 --rounds 2 --pace 1 --cadence-ms 1000 --wait-ms 20`). Parity in this run is against batch size 4, not scalar:
+
+| max batch | round | wall s | streams/s | tokens/s | TTFS p50 / p90 / max ms | first partial p50 ms | batched verify calls (rows/call) | batched decode calls (rows/call) | scalar verify / decode calls | model time s | divergent streams |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 4 | 0 | 6.56 | 1.22 | 58.5 | 672 / 700 / 700 | 2195 | 8 (3.00) | 315 (2.90) | 2 / 105 | 5.52 | 0 |
+| 4 | 1 | 6.56 | 1.22 | 58.5 | 612 / 711 / 711 | 2186 | 8 (3.00) | 313 (2.91) | 2 / 105 | 5.54 | 0 |
+| 8 | 0 | 6.58 | 1.22 | 58.4 | 626 / 773 / 774 | 1962 | 7 (4.00) | 277 (3.51) | 2 / 101 | 5.61 | 0 |
+| 8 | 1 | 6.55 | 1.22 | 58.6 | 652 / 717 / 717 | 1962 | 8 (3.75) | 321 (3.28) | 0 / 12 | 5.53 | 0 |
+
+Observations from these runs only: in the commit burst, batch size 4 completed the round in 1.82 to 1.86 s against 2.59 to 2.65 s for scalar execution, and size 8 in 2.14 to 2.16 s. Median TTFS was higher with batching (1817 to 1858 ms at size 4, 2138 to 2156 ms at size 8, against 1605 to 1710 ms scalar), and the slowest stream finished sooner (maximum 1818 to 1859 ms at size 4 against 2590 to 2645 ms scalar), because batched rows finish together. In the paced runs throughput was bounded by the audio rate and was equal across sizes, and median TTFS was 554 to 596 ms scalar against 612 to 672 ms batched. Every final token sequence matched across sizes in every round. Shapes, model sizes, worker counts, and hardware other than those listed were not measured.
 
 ## Endpointing
 
@@ -281,5 +341,6 @@ Server-side limits applied per backend: Whisper streams are capped at 30 s of au
 
 ### Test coverage
 
-- `tests/e2e_smoke.rs` runs in CI. It starts the real binary with the mock backend and checks, for both transports against one server: final text equal to the backend's offline decode, split frames, disconnect followed by reuse of the only stream slot, a `sequence_violation` error followed by a clean stream, endpointing without a client `commit`, and shutdown when stdin closes.
+- `tests/batching.rs` runs in CI. With a deterministic batch-capable mock it checks that queued commits share verification and decode calls and match the offline decode, that batch sizes zero and one and a backend without batch support issue no batched call, the configured size limit, that a commit accepted during an in-flight draft decode call makes both drafts retire after that call with their verified prefixes, cancel and disconnect during a batched call, shutdown with a batch in flight, recovery after a backend panic, that a panic in a model call or in encoding at admission fails the stream and removes its queued commit before the panicked job's permit is released (with a second lane ready to admit it), that a commit accepted while a retiring row is detokenized prevents the next call, and HTTP and WebSocket streams batched on one coordinator with finals equal to a batch size of one. Each test also checks that every session is dropped and every permit released.
+- `tests/e2e_smoke.rs` runs in CI. It starts the real binary with the mock backend and checks, for both transports against one server: final text equal to the backend's offline decode, split frames, disconnect followed by reuse of the only stream slot, a `sequence_violation` error followed by a clean stream, endpointing without a client `commit`, shutdown when stdin closes, and concurrent HTTP and WebSocket streams of uneven length with `--max-batch-size` 1, 4 (with a collection delay), and 8, whose finals must equal the offline decode in every configuration.
 - `tests/real_model_smoke.rs` is opt-in (`#[ignore]`, feature `candle`). For Whisper and the pinned Qwen3-ASR checkpoint it compares the final token ids of a direct `DevlSession` with the ids behind the `final` event of an HTTP stream and of a WebSocket stream over identical PCM and session settings. The wire carries text only, so the ids are read at the coordinator's detokenizer, and the test requires that the final text map to exactly the direct session's ids. Procedure: README, "CI and real-model smoke checks".

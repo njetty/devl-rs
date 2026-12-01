@@ -36,7 +36,8 @@ pub mod wire;
 pub mod ws;
 
 pub use coordinator::{
-    Coordinator, CoordinatorConfig, CoordinatorError, CoordinatorStats, Detokenizer, StreamSession,
+    BatchingConfig, Coordinator, CoordinatorConfig, CoordinatorError, CoordinatorStats,
+    Detokenizer, StreamSession,
 };
 pub use devl_core::StreamId;
 pub use endpoint::{

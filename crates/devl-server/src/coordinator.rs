@@ -58,6 +58,14 @@
 //! does not grow with the number of completed streams. Pending `Partial`
 //! events are discarded when a terminal event is queued.
 //!
+//! # Batching
+//!
+//! [`CoordinatorConfig::batching`] is disabled by default, and a maximum batch
+//! size of zero or one keeps the scalar path above unchanged. A larger size
+//! replaces `PriorityScheduler` with the core `BatchScheduler` and runs each
+//! admitted pass with the core stage API (`DevlSession::begin_draft_pass`,
+//! `run_pass_step`), one model call per dispatch. See [`BatchingConfig`].
+//!
 //! # Limits
 //!
 //! `DevlSession::commit` has no preemption hook. A commit already running when
@@ -65,7 +73,10 @@
 //! its result is discarded, and its stream keeps an admission slot until it
 //! returns.
 
+mod batch;
+
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
@@ -73,8 +84,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use devl_core::{
-    DevlBackend, DevlSession, JobPriority, PriorityScheduler, SchedulerConfig, SessionConfig,
-    StreamId, TokenId,
+    BatchScheduler, BatchSchedulerConfig, BatchSubmitError, DevlBackend, DevlSession, JobPriority,
+    PriorityScheduler, SchedulerConfig, SessionConfig, StreamId, TokenId,
 };
 use thiserror::Error;
 
@@ -103,6 +114,44 @@ pub struct CoordinatorConfig {
     pub draft_cadence_samples: u64,
     /// Maximum simultaneously open streams. Must be at least 1.
     pub max_streams: usize,
+    /// Opt-in batched execution. Disabled by default.
+    pub batching: BatchingConfig,
+}
+
+/// Opt-in batched execution for [`Coordinator`].
+///
+/// With `max_batch_size` of zero or one (the default) workers run scalar passes
+/// through `PriorityScheduler`, unchanged. A larger value admits passes through
+/// the core `BatchScheduler` and dispatches each verification or decode
+/// operation for up to `max_batch_size` streams in one backend call when the
+/// backend's batch hooks accept the rows; other rows use the scalar method.
+///
+/// * Each worker is one execution lane. It holds at most `max_batch_size`
+///   admitted passes, so admitted passes are bounded by
+///   `workers * max_batch_size` and admitted drafts additionally by
+///   `scheduler.max_concurrent_drafts`. Queued jobs are bounded by
+///   `2 * max_streams` (one commit and one coalesced draft per stream).
+/// * Commits are admitted ahead of drafts in FIFO order and never wait for
+///   collection. An accepted commit asks every admitted draft to yield; a draft
+///   finishes its in-flight model call, then retires at that boundary, saving its
+///   verified prefix when verification completed.
+/// * Drafts collect for at most `draft_wait` from the oldest ready draft.
+/// * The `Partial` and `Final` wire events, credit, limits, and teardown rules
+///   are unchanged. Batched rows can round differently from scalar rows near
+///   logit ties; see `docs/ARCHITECTURE.md` Section 7.6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BatchingConfig {
+    /// Maximum rows per backend call. Zero or one disables batching.
+    pub max_batch_size: usize,
+    /// Maximum draft collection delay. Zero dispatches ready drafts at once.
+    pub draft_wait: Duration,
+}
+
+impl BatchingConfig {
+    /// Whether batched execution is enabled (`max_batch_size > 1`).
+    pub fn enabled(&self) -> bool {
+        self.max_batch_size > 1
+    }
 }
 
 impl Default for CoordinatorConfig {
@@ -114,6 +163,7 @@ impl Default for CoordinatorConfig {
             limits: StreamLimits::default(),
             draft_cadence_samples: 32_000,
             max_streams: 64,
+            batching: BatchingConfig::default(),
         }
     }
 }
@@ -150,7 +200,73 @@ pub struct CoordinatorStats {
     pub active_drafts: usize,
     /// Distinct streams with executing drafts. Bounded by the
     /// concurrent draft limit, independent of completed streams.
+    /// With batching, the admitted drafts.
     pub tracked_streams: usize,
+}
+
+/// The job queue: scalar `PriorityScheduler` or opt-in `BatchScheduler`.
+enum Jobs<T> {
+    Scalar(PriorityScheduler<T>),
+    Batch(BatchScheduler<T>),
+}
+
+/// The shared batch compatibility key. Every stream uses clones of one backend.
+const BATCH_KEY: Option<u64> = Some(0);
+
+impl<T: Send + 'static> Jobs<T> {
+    fn new(config: &CoordinatorConfig) -> Self {
+        let batching = config.batching;
+        if !batching.enabled() {
+            return Self::Scalar(PriorityScheduler::new(config.scheduler));
+        }
+        let nz = |n: usize| NonZeroUsize::new(n.max(1)).expect("nonzero");
+        Self::Batch(BatchScheduler::new(BatchSchedulerConfig {
+            max_batch_size: nz(batching.max_batch_size),
+            max_active: nz(config.workers.saturating_mul(batching.max_batch_size)),
+            max_active_drafts: config.scheduler.max_concurrent_drafts,
+            max_queued: nz(config.max_streams.saturating_mul(2)),
+            draft_wait: batching.draft_wait,
+        }))
+    }
+
+    /// Queue a draft. Drafts are advisory, so a rejected draft is dropped.
+    fn submit_draft(&self, id: StreamId, payload: T) {
+        match self {
+            Self::Scalar(s) => {
+                s.submit_draft(id, payload);
+            }
+            Self::Batch(s) => drop(s.submit(id, JobPriority::Draft, BATCH_KEY, payload)),
+        }
+    }
+
+    /// Queue a commit. `Err` carries the reason it was rejected.
+    fn submit_commit(&self, id: StreamId, payload: T) -> Result<(), &'static str> {
+        match self {
+            Self::Scalar(s) => {
+                s.submit_commit(id, payload);
+                Ok(())
+            }
+            Self::Batch(s) => match s.submit(id, JobPriority::Commit, BATCH_KEY, payload) {
+                Ok(_) => Ok(()),
+                Err(BatchSubmitError::Full(_)) => Err("commit queue full"),
+                Err(BatchSubmitError::Shutdown(_)) => Err("server shutting down"),
+            },
+        }
+    }
+
+    fn cancel_stream(&self, id: StreamId) -> Vec<T> {
+        match self {
+            Self::Scalar(s) => s.cancel_stream(id),
+            Self::Batch(s) => s.cancel_stream(id),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            Self::Scalar(s) => s.shutdown(),
+            Self::Batch(s) => drop(s.shutdown()),
+        }
+    }
 }
 
 fn plock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -178,7 +294,7 @@ where
     config: CoordinatorConfig,
     backend: B,
     detokenizer: Detokenizer,
-    scheduler: PriorityScheduler<Arc<StreamShared<B>>>,
+    scheduler: Jobs<Arc<StreamShared<B>>>,
     registry: Mutex<Registry>,
     endpointing: Option<EndpointPolicyFactory>,
     next_stream_id: AtomicU64,
@@ -251,7 +367,7 @@ where
             config,
             backend,
             detokenizer: Arc::new(detokenizer),
-            scheduler: PriorityScheduler::new(config.scheduler),
+            scheduler: Jobs::new(&config),
             registry: Mutex::new(Registry {
                 streams: HashMap::new(),
                 shutting_down: false,
@@ -263,7 +379,10 @@ where
         let workers = (0..config.workers)
             .map(|_| {
                 let shared = Arc::clone(&shared);
-                std::thread::spawn(move || worker_loop(&shared))
+                std::thread::spawn(move || match &shared.scheduler {
+                    Jobs::Scalar(scheduler) => worker_loop(scheduler),
+                    Jobs::Batch(scheduler) => batch::worker_loop(&shared, scheduler),
+                })
             })
             .collect();
 
@@ -305,7 +424,7 @@ where
                 last_partial_text: None,
                 policy: shared.endpointing.as_ref().map(|f| f(id)),
             }),
-            session: Mutex::new(Some(session)),
+            session: Mutex::new(Slot::Ready(session)),
             events: EventQueue::new(),
         });
         let weak = Arc::downgrade(&stream) as Weak<dyn StreamControl>;
@@ -321,13 +440,24 @@ where
     /// Current counters.
     pub fn stats(&self) -> CoordinatorStats {
         let s = &self.shared;
-        CoordinatorStats {
-            open_streams: plock(&s.registry).streams.len(),
-            pending_commits: s.scheduler.pending_commits(),
-            pending_drafts: s.scheduler.pending_drafts(),
-            active_commits: s.scheduler.active_commits(),
-            active_drafts: s.scheduler.active_drafts(),
-            tracked_streams: s.scheduler.tracked_streams(),
+        let open_streams = plock(&s.registry).streams.len();
+        match &s.scheduler {
+            Jobs::Scalar(j) => CoordinatorStats {
+                open_streams,
+                pending_commits: j.pending_commits(),
+                pending_drafts: j.pending_drafts(),
+                active_commits: j.active_commits(),
+                active_drafts: j.active_drafts(),
+                tracked_streams: j.tracked_streams(),
+            },
+            Jobs::Batch(j) => CoordinatorStats {
+                open_streams,
+                pending_commits: j.queued_commits(),
+                pending_drafts: j.queued_drafts(),
+                active_commits: j.active_commits(),
+                active_drafts: j.active_drafts(),
+                tracked_streams: j.active_drafts(),
+            },
         }
     }
 
@@ -335,7 +465,8 @@ where
     /// ("server shutting down"), release all sessions, and join the workers.
     ///
     /// Running drafts yield at their next step boundary. A running commit
-    /// finishes and its result is discarded. Idempotent; also run on drop.
+    /// finishes its in-flight call (scalar: the whole commit) and its result is
+    /// discarded. Idempotent; also run on drop.
     pub fn shutdown(&self) {
         let open: Vec<Arc<dyn StreamControl>> = {
             let mut registry = plock(&self.shared.registry);
@@ -366,18 +497,19 @@ where
     }
 }
 
-fn worker_loop<B: DevlBackend + Clone + Send + Sync + 'static>(shared: &Shared<B>)
-where
+fn worker_loop<B: DevlBackend + Clone + Send + Sync + 'static>(
+    scheduler: &PriorityScheduler<Arc<StreamShared<B>>>,
+) where
     B::AudioEncoding: Send,
 {
-    while let Some(job) = shared.scheduler.next_job() {
+    while let Some(job) = scheduler.next_job() {
         let priority = job.priority();
         let seq = job.seq();
         // `_permit` is released at the end of this iteration on every path.
         let (stream, _permit) = job.into_parts();
         let ran = catch_unwind(AssertUnwindSafe(|| match priority {
             JobPriority::Commit => stream.run_commit(),
-            JobPriority::Draft => stream.run_draft(seq),
+            JobPriority::Draft => stream.run_draft(seq, scheduler),
         }));
         if ran.is_err() {
             stream.fail(internal("inference worker panicked"));
@@ -401,6 +533,16 @@ struct StreamState {
     policy: Option<Box<dyn EndpointPolicy>>,
 }
 
+/// Ownership of a stream's `DevlSession`.
+enum Slot<S> {
+    /// Held in the stream. Scalar workers lock it for a whole pass.
+    Ready(S),
+    /// Moved to a batch worker for a pass. The worker returns or releases it.
+    Loaned,
+    /// Dropped. The stream has left (or is leaving) the registry.
+    Released,
+}
+
 /// Lock order: `state` and `session` are never held together by the
 /// connection side. Workers take `session` then `state` briefly.
 struct StreamShared<B: DevlBackend + Clone + Send + Sync + 'static>
@@ -412,7 +554,7 @@ where
     /// Lock-free mirror of `state.done`, polled by the preemption predicate.
     closed: AtomicBool,
     state: Mutex<StreamState>,
-    session: Mutex<Option<DevlSession<B>>>,
+    session: Mutex<Slot<DevlSession<B>>>,
     events: EventQueue,
 }
 
@@ -484,7 +626,13 @@ where
                 drop(st);
                 self.pump(false);
             }
-            Accepted::Commit => self.start_commit_locked(&mut st),
+            Accepted::Commit => {
+                self.start_commit_locked(&mut st);
+                if st.done {
+                    drop(st);
+                    self.release_session(false);
+                }
+            }
             Accepted::Cancel => {
                 self.emit_locked(&mut st, ServerEvent::Cancelled);
                 self.finish_locked(&mut st);
@@ -506,7 +654,9 @@ where
     fn start_commit_locked(self: &Arc<Self>, st: &mut StreamState) {
         if !st.done {
             st.committing = true;
-            self.ctx.scheduler.submit_commit(self.id, Arc::clone(self));
+            if let Err(reason) = self.ctx.scheduler.submit_commit(self.id, Arc::clone(self)) {
+                self.fail_locked(st, internal(reason));
+            }
         }
     }
 
@@ -583,7 +733,11 @@ where
             }
         };
         if let Some(mut guard) = session {
-            let released = guard.take();
+            // A loaned session is released by its batch worker on return.
+            if matches!(*guard, Slot::Loaned) {
+                return;
+            }
+            let released = std::mem::replace(&mut *guard, Slot::Released);
             drop(guard);
             drop(released);
             plock(&self.ctx.registry).streams.remove(&self.id);
@@ -616,9 +770,9 @@ where
                     Err(TryLockError::WouldBlock) => return,
                 }
             };
-            match guard.as_mut() {
-                Some(session) => self.drain_into(session),
-                None => return,
+            match &mut *guard {
+                Slot::Ready(session) => self.drain_into(session),
+                Slot::Loaned | Slot::Released => return,
             }
         }
     }
@@ -647,7 +801,7 @@ where
         }
     }
 
-    fn run_draft(&self, seq: u64) {
+    fn run_draft(&self, seq: u64, scheduler: &PriorityScheduler<Arc<Self>>) {
         {
             let st = plock(&self.state);
             if st.done || st.committing {
@@ -656,14 +810,13 @@ where
         }
         let outcome = {
             let mut guard = plock(&self.session);
-            let Some(session) = guard.as_mut() else {
+            let Slot::Ready(session) = &mut *guard else {
                 return;
             };
             self.drain_into(session);
             if self.closed.load(Ordering::Acquire) || plock(&self.state).committing {
                 return;
             }
-            let scheduler = &self.ctx.scheduler;
             // Backend errors in a draft are non-fatal and leave the session
             // intact; the commit pass re-runs the work and surfaces any
             // persistent failure.
@@ -711,7 +864,7 @@ where
     fn run_commit(&self) {
         let result = {
             let mut guard = plock(&self.session);
-            let Some(session) = guard.as_mut() else {
+            let Slot::Ready(session) = &mut *guard else {
                 return;
             };
             if self.closed.load(Ordering::Acquire) {
@@ -727,6 +880,11 @@ where
                 .map(|r| (r.tokens.clone(), samples))
                 .map_err(|e| e.to_string())
         };
+        self.publish_final(result);
+    }
+
+    /// Emit the final or the commit error, unless the stream already ended.
+    fn publish_final(&self, result: Result<(Vec<TokenId>, u64), String>) {
         let mut st = plock(&self.state);
         if st.done {
             // Cancelled or shut down while committing: discard the result.

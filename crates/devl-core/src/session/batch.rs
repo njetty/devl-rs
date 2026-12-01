@@ -257,7 +257,7 @@ fn candidate_prefix<'a, B: ?Sized + 'a>(
         .count()
 }
 
-fn dispatch<R, T, E>(
+pub(super) fn dispatch<R, T, E>(
     candidates: usize,
     mut rows: impl Iterator<Item = R>,
     prefix: impl FnOnce(&[R]) -> usize,

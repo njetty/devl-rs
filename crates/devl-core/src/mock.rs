@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use thiserror::Error;
 
-use crate::backend::{DevlBackend, StepOutput, TokenId, VerifyOutput};
+use crate::backend::{
+    BatchResult, DecodeRow, DevlBackend, StepOutput, TokenId, VerifyOutput, VerifyRow,
+};
 
 /// Default EOS token ID used by [`MockBackend`].
 pub const MOCK_EOS_TOKEN: TokenId = 0;
@@ -72,6 +74,14 @@ pub struct MockMetrics {
     pub decode_step_calls: AtomicUsize,
     /// Number of `encode_audio` calls that received a reusable `prior_encoding`.
     pub prior_encoding_reuses: AtomicUsize,
+    /// Total `verify_batch` invocations with at least two rows.
+    pub verify_batch_calls: AtomicUsize,
+    /// Total `decode_batch` invocations with at least two rows.
+    pub decode_batch_calls: AtomicUsize,
+    /// Rows executed by `verify_batch` and `decode_batch` calls.
+    pub batched_rows: AtomicUsize,
+    /// Largest row count of a single batched call.
+    pub max_batch_rows: AtomicUsize,
 }
 
 type StepHook = Arc<dyn Fn(usize) + Send + Sync>;
@@ -95,6 +105,7 @@ pub struct MockBackend {
     fail_next_verify: Arc<AtomicBool>,
     fail_next_decode_step: Arc<AtomicBool>,
     step_hook: Option<StepHook>,
+    batch_limit: usize,
     metrics: Arc<MockMetrics>,
 }
 
@@ -117,6 +128,7 @@ impl MockBackend {
             fail_next_verify: Arc::new(AtomicBool::new(false)),
             fail_next_decode_step: Arc::new(AtomicBool::new(false)),
             step_hook: None,
+            batch_limit: 0,
             metrics: Arc::new(MockMetrics::default()),
         }
     }
@@ -146,6 +158,32 @@ impl MockBackend {
     {
         self.step_hook = Some(Arc::new(hook));
         self
+    }
+
+    /// Accept batched verification and decode of up to `limit` rows.
+    ///
+    /// Batched calls run each row through the scalar method, so outputs match
+    /// scalar execution exactly. Zero or one keeps scalar fallback (the default).
+    /// Calls are counted in [`MockMetrics`].
+    pub fn with_batch_limit(mut self, limit: usize) -> Self {
+        self.batch_limit = limit;
+        self
+    }
+
+    fn record_batch(&self, calls: &AtomicUsize, rows: usize) {
+        calls.fetch_add(1, Ordering::Relaxed);
+        self.metrics.batched_rows.fetch_add(rows, Ordering::Relaxed);
+        self.metrics
+            .max_batch_rows
+            .fetch_max(rows, Ordering::Relaxed);
+    }
+
+    fn batch_prefix(&self, rows: usize) -> usize {
+        if self.batch_limit > 1 {
+            rows.min(self.batch_limit)
+        } else {
+            0
+        }
     }
 
     /// Inject a one-shot failure on the next `encode_audio` call.
@@ -357,5 +395,41 @@ impl DevlBackend for MockBackend {
         let token = self.predict_next(&encoding.reference_tokens, &kv.generated_tokens);
         let logits = self.include_logits.then(|| self.synthetic_logits(token));
         Ok(StepOutput { token, logits })
+    }
+
+    fn verify_batch_prefix(
+        &self,
+        rows: &[VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        self.batch_prefix(rows.len())
+    }
+
+    fn verify_batch(
+        &self,
+        rows: &mut [VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<VerifyOutput, Self::Error> {
+        self.record_batch(&self.metrics.verify_batch_calls, rows.len());
+        Ok(rows
+            .iter_mut()
+            .map(|row| self.verify_draft(row.encoding, row.kv, row.draft))
+            .collect())
+    }
+
+    fn decode_batch_prefix(
+        &self,
+        rows: &[DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        self.batch_prefix(rows.len())
+    }
+
+    fn decode_batch(
+        &self,
+        rows: &mut [DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<StepOutput, Self::Error> {
+        self.record_batch(&self.metrics.decode_batch_calls, rows.len());
+        Ok(rows
+            .iter_mut()
+            .map(|row| self.decode_step(row.encoding, row.kv, row.input_token))
+            .collect())
     }
 }

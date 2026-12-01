@@ -206,12 +206,25 @@ impl<T: Send + 'static> BatchScheduler<T> {
     /// A yield request survives the dequeue or cancellation of the commit that
     /// caused it. A cancelled job retains its slot until its permit is dropped.
     pub fn job_status(&self, stream_id: StreamId, seq: u64) -> BatchJobStatus {
-        let state = self.inner.state.lock().expect("scheduler mutex poisoned");
-        state
-            .active
-            .get(&stream_id)
-            .filter(|job| job.seq == seq)
-            .map_or(BatchJobStatus::Cancelled, |job| job.status)
+        self.job_statuses(&[(stream_id, seq)])[0]
+    }
+
+    /// Read the status of several jobs under one lock acquisition.
+    ///
+    /// A dispatcher that decides a model call from this snapshot makes that
+    /// decision atomically with respect to submissions: a commit accepted
+    /// afterwards requests a yield at the following boundary.
+    pub fn job_statuses(&self, jobs: &[(StreamId, u64)]) -> Vec<BatchJobStatus> {
+        let state = self.lock();
+        jobs.iter()
+            .map(|&(stream_id, seq)| {
+                state
+                    .active
+                    .get(&stream_id)
+                    .filter(|job| job.seq == seq)
+                    .map_or(BatchJobStatus::Cancelled, |job| job.status)
+            })
+            .collect()
     }
 
     /// Select a batch if it is runnable and its collection window has closed.
@@ -263,6 +276,31 @@ impl<T: Send + 'static> BatchScheduler<T> {
             .chain(drafts)
             .map(|row| row.job.payload)
             .collect()
+    }
+
+    /// Queued commit jobs.
+    pub fn queued_commits(&self) -> usize {
+        self.lock().commits.len()
+    }
+
+    /// Queued draft jobs.
+    pub fn queued_drafts(&self) -> usize {
+        self.lock().drafts.len()
+    }
+
+    /// Admitted commit jobs whose permits are live.
+    pub fn active_commits(&self) -> usize {
+        let state = self.lock();
+        state.active.len() - state.active_drafts
+    }
+
+    /// Admitted draft jobs whose permits are live.
+    pub fn active_drafts(&self) -> usize {
+        self.lock().active_drafts
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State<T>> {
+        self.inner.state.lock().expect("scheduler mutex poisoned")
     }
 
     // Err contains the remaining collection time, or None to await a state change.

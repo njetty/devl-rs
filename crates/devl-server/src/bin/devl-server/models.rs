@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use devl_core::{SchedulerConfig, SessionConfig, TokenId};
-use devl_server::{CoordinatorConfig, StreamLimits};
+use devl_server::{BatchingConfig, CoordinatorConfig, StreamLimits};
 
 /// Result type for model loading.
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -60,6 +60,7 @@ pub fn coordinator_config(
         limits,
         draft_cadence_samples: draft_cadence_ms * (SAMPLE_RATE_HZ / 1_000),
         max_streams,
+        batching: BatchingConfig::default(),
     }
 }
 
@@ -73,7 +74,9 @@ pub fn mock_detokenize(tokens: &[TokenId]) -> String {
 }
 
 /// Deterministic mock backend with checkpoint transcripts at 1 s and 2 s of
-/// 16 kHz audio. Its tokens are synthetic, not speech.
+/// 16 kHz audio. Its tokens are synthetic, not speech. It accepts batched
+/// calls of up to 8 rows (exact, row by row), which only `--max-batch-size`
+/// greater than one uses.
 #[cfg(feature = "mock")]
 pub fn mock_backend() -> devl_core::mock::MockBackend {
     use devl_core::mock::{MOCK_EOS_TOKEN, MockBackend};
@@ -81,6 +84,7 @@ pub fn mock_backend() -> devl_core::mock::MockBackend {
         (16_000, vec![11, 12, MOCK_EOS_TOKEN]),
         (32_000, vec![11, 12, 13, MOCK_EOS_TOKEN]),
     ])
+    .with_batch_limit(8)
 }
 
 #[cfg(feature = "candle")]

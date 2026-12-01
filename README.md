@@ -231,6 +231,7 @@ path was checked only on the clips listed in the pull request that added it.
 | `--http`, `--ws` | `127.0.0.1:8080`, `127.0.0.1:8081` | Listen addresses; `off` disables a listener. |
 | `--workers`, `--max-streams` | 2, 8 | Inference workers and simultaneous streams. Extra streams get an `internal` error ("stream limit reached"); HTTP answers 503. |
 | `--draft-cadence-ms` | 2000 | Audio between checkpoint drafts. |
+| `--max-batch-size`, `--batch-wait-ms` | 1, 0 | Opt-in batched inference: rows per model call (1 keeps scalar execution) and the maximum draft collection delay. Batched Qwen3-ASR execution is CPU `f32` only; see `docs/SERVER_CONTRACT.md`, Batching. |
 
 Feature flags of the `devl-server` crate: `mock` (default; enables
 `devl-core/test-utils` for the mock backend) and `candle` (Whisper and

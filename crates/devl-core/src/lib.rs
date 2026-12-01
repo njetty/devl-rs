@@ -25,6 +25,6 @@ pub use scheduler::{
     PriorityScheduler, ScheduledJob, SchedulerConfig, StreamId,
 };
 pub use session::{
-    BatchError, CommitResult, DevlError, DevlSession, DraftOutcome, DraftResult, SessionConfig,
-    SessionState,
+    BatchError, CommitResult, CommitStart, DevlError, DevlSession, DraftOutcome, DraftResult,
+    PassKind, PassStep, SessionConfig, SessionPass, SessionState, run_pass_step,
 };
