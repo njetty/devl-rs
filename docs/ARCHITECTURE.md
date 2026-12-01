@@ -989,6 +989,19 @@ Set the limit to zero or one to run complete scalar passes in input order,
 or use `run_draft_cancellable` for scalar checkpoint preemption.
 Both batch methods return one result per supplied session in input order.
 
+The stage API serves dispatchers that must yield between model calls.
+`DevlSession::begin_draft_pass` and `begin_commit_pass` check the lifecycle,
+apply checkpoint promotion, encode, and return a `SessionPass` that owns the
+pass's encoding, working cache, capped prior draft, and selected prefix
+without borrowing the session. `run_pass_step` issues exactly one backend call
+for the contiguous leading passes that wait on the same operation (verification
+or one decode token), using the backend's prefix hooks and scalar fallback.
+The caller supplies the executing backend and must group only passes produced
+by sessions sharing its execution context. `finish_draft_pass` stores a
+completed pass, or a verified pass retired early as a preempted checkpoint, and
+ignores failed or unverified passes. `finish_commit_pass` finalizes a completed
+commit, and `abort_commit_pass` moves an abandoned commit to `Failed`.
+
 ### 7.2 Row input, state, and results
 
 Each admitted job has one continuation identified by stream and scheduler
@@ -1080,10 +1093,12 @@ Cancelling or shutting down invalidates owned jobs by stream and sequence
 without releasing their permits. An accepted commit records a sticky yield
 request for each admitted draft.
 
-The following operation dispatch and coordinator rules are planned. Admission
-does not drive the session batch entry points in §7.1. Their whole-pass execution
-cannot yield between model operations. A stage dispatcher must use the recorded
-job status and serialize each operation's dispatch decision with submissions.
+Admission does not drive the whole-pass session batch entry points in §7.1,
+which cannot yield between model operations. The `devl-server` coordinator
+(opt-in `BatchingConfig`) drives admitted jobs through the stage API and reads
+the recorded job status at every operation boundary. The rules below describe
+the target dispatcher; the server implementation and its differences are listed
+after them.
 
 Core owns job admission and stage dispatch. Preserve FIFO commit admission by
 submission sequence and the existing draft coalescing and concurrency cap.
@@ -1127,7 +1142,17 @@ prefix as ineligible for promotion. The added blocking work on a shared lane
 is bounded in operations by the call already in flight and its row retirement.
 Actual call duration depends on model, shape, and hardware.
 
-### 7.5 Ownership, cancellation, and teardown (planned)
+The server coordinator implements these rules with one lane per worker. A
+lane takes one admitted batch of one priority, owns those sessions for their
+passes, and decides each call from one `BatchScheduler::job_statuses` snapshot
+of its rows taken under the scheduler lock. A commit accepted after that
+snapshot requests a yield at the next boundary. Differences from the target: an admitted commit batch runs to
+completion, and commits accepted during it are not merged into it; they wait
+for another worker or for the batch to finish. Draft encoding runs per row
+before the first verification call, with a status check before each row.
+`docs/SERVER_CONTRACT.md` (Batching) lists the bounds and lifecycle rules.
+
+### 7.5 Ownership, cancellation, and teardown
 
 The worker takes exclusive ownership of the session or its pass state under a
 short per-stream guard, then releases the guard before waiting or invoking a
@@ -1150,6 +1175,10 @@ cancelled rows. Once a call is in flight, let it finish and discard results for
 closed streams. A cancelled commit produces no further work or output after
 that call. Other rows keep their own state and ordering. Sequence checks prevent
 old completions from retiring or updating newer work.
+
+The `devl-server` batch lane implements these rules: it moves a session out of
+its stream under a short guard and returns it, or releases it when the stream
+ended, before dropping the job permit, including during unwind.
 
 Keep one RAII job permit per admitted stream job across collection and every
 continuation. Release it exactly once on completion, preemption, cancellation,

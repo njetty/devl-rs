@@ -15,11 +15,12 @@ mod models;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use devl_core::{DevlBackend, SessionConfig, TokenId};
 use devl_server::{
-    Coordinator, HttpConfig, HttpServer, SilenceEndpointConfig, SilenceEndpointPolicy, WsConfig,
-    WsServer,
+    BatchingConfig, Coordinator, HttpConfig, HttpServer, SilenceEndpointConfig,
+    SilenceEndpointPolicy, WsConfig, WsServer,
 };
 use models::{Result, SAMPLE_RATE_HZ};
 
@@ -34,6 +35,8 @@ usage: devl-server [options]
   --workers <n>                        inference workers, default 2
   --max-streams <n>                    simultaneous streams, default 8
   --draft-cadence-ms <ms>              checkpoint draft cadence, default 2000
+  --max-batch-size <n>                 opt-in batched inference: rows per model call, default 1 (scalar)
+  --batch-wait-ms <ms>                 with batching: maximum draft collection delay, default 0
   --end-silence-ms <ms>                enable silence endpointing: end the turn after this much silence
   --checkpoint-silence-ms <ms>         with endpointing: request a draft after this much silence
   --speech-threshold <peak>            with endpointing: speech peak in [0,1], default 0.01
@@ -50,6 +53,8 @@ struct Args {
     workers: usize,
     max_streams: usize,
     draft_cadence_ms: u64,
+    max_batch_size: usize,
+    batch_wait_ms: u64,
     end_silence_ms: Option<u64>,
     checkpoint_silence_ms: Option<u64>,
     speech_threshold: f32,
@@ -66,6 +71,8 @@ fn parse_args() -> Result<Option<Args>> {
         workers: 2,
         max_streams: 8,
         draft_cadence_ms: 2_000,
+        max_batch_size: 1,
+        batch_wait_ms: 0,
         end_silence_ms: None,
         checkpoint_silence_ms: None,
         speech_threshold: 0.01,
@@ -91,6 +98,8 @@ fn parse_args() -> Result<Option<Args>> {
             "--workers" => args.workers = value()?.parse()?,
             "--max-streams" => args.max_streams = value()?.parse()?,
             "--draft-cadence-ms" => args.draft_cadence_ms = duration_ms(&flag, &value()?)?,
+            "--max-batch-size" => args.max_batch_size = value()?.parse()?,
+            "--batch-wait-ms" => args.batch_wait_ms = duration_ms(&flag, &value()?)?,
             "--end-silence-ms" => args.end_silence_ms = Some(duration_ms(&flag, &value()?)?),
             "--checkpoint-silence-ms" => {
                 args.checkpoint_silence_ms = Some(duration_ms(&flag, &value()?)?)
@@ -126,13 +135,17 @@ where
     B: DevlBackend + Clone + Send + Sync + 'static,
     B::AudioEncoding: Send,
 {
-    let config = models::coordinator_config(
+    let mut config = models::coordinator_config(
         session,
         max_stream_samples,
         args.workers,
         args.max_streams,
         args.draft_cadence_ms,
     );
+    config.batching = BatchingConfig {
+        max_batch_size: args.max_batch_size,
+        draft_wait: Duration::from_millis(args.batch_wait_ms),
+    };
     let coordinator = Arc::new(match args.end_silence_ms {
         None => Coordinator::new(backend, detokenize, config)?,
         Some(end) => {
@@ -158,7 +171,11 @@ where
         .transpose()?;
 
     let mut out = std::io::stdout().lock();
-    writeln!(out, "ready backend={}", args.backend)?;
+    writeln!(
+        out,
+        "ready backend={} max_batch_size={}",
+        args.backend, args.max_batch_size
+    )?;
     if let Some(s) = &http {
         writeln!(out, "http http://{}/v1/stream", s.local_addr())?;
     }

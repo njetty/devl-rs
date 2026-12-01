@@ -2,8 +2,10 @@
 //! KV-cache rollback, and resumed greedy decoding.
 
 mod batch;
+mod stage;
 
 pub use batch::BatchError;
+pub use stage::{CommitStart, PassKind, PassStep, SessionPass, run_pass_step};
 use thiserror::Error;
 
 use crate::backend::{DevlBackend, TokenId, VerifyOutput};
@@ -436,47 +438,57 @@ impl<B: DevlBackend> DevlSession<B> {
         kv: &mut B::KvCache,
         verify: VerifyOutput,
     ) -> Result<DecodeProgress, DevlError<B::Error>> {
-        let is_eos = |token| self.backend.is_eos_token(token);
-        let capped_draft = self.capped_draft();
-        let k = capped_draft.len();
-        let expected = k.max(1);
-        if verify.argmax_tokens.len() != expected {
-            return Err(DevlError::InvalidVerifyOutput {
-                expected,
-                actual: verify.argmax_tokens.len(),
-            });
-        }
-
-        let mut accepted_prefix_len = 0usize;
-        let mut accepted_eos = false;
-        for (&draft_tok, &argmax_tok) in capped_draft.iter().zip(&verify.argmax_tokens) {
-            if draft_tok != argmax_tok {
-                break;
-            }
-            accepted_prefix_len += 1;
-            if is_eos(draft_tok) {
-                accepted_eos = true;
-                break;
-            }
-        }
-
-        let tokens = if accepted_eos || (k > 0 && accepted_prefix_len == k) {
-            capped_draft[..accepted_prefix_len].to_vec()
-        } else {
-            let mut prefix = Vec::with_capacity(accepted_prefix_len + 1);
-            prefix.extend_from_slice(&capped_draft[..accepted_prefix_len]);
-            prefix.push(verify.argmax_tokens[accepted_prefix_len]);
-            prefix
-        };
-
-        // Truncate KV after `tokens[..tokens.len() - 1]` so `tokens.last()` serves
-        // uniformly as the decode seed (Algorithm 1, line 7).
-        self.backend.rollback_kv(kv, tokens.len() - 1)?;
-        Ok(DecodeProgress {
-            tokens,
-            accepted_prefix_len,
-            draft_len: k,
-            decode_steps: 0,
-        })
+        select_prefix(&self.backend, self.capped_draft(), kv, verify)
     }
+}
+
+/// Validate a verification output, select the greedy prefix, and roll back `kv`
+/// so the prefix's last token is the decode seed (§3 steps 2-5).
+fn select_prefix<B: DevlBackend>(
+    backend: &B,
+    capped_draft: &[TokenId],
+    kv: &mut B::KvCache,
+    verify: VerifyOutput,
+) -> Result<DecodeProgress, DevlError<B::Error>> {
+    let is_eos = |token| backend.is_eos_token(token);
+    let k = capped_draft.len();
+    let expected = k.max(1);
+    if verify.argmax_tokens.len() != expected {
+        return Err(DevlError::InvalidVerifyOutput {
+            expected,
+            actual: verify.argmax_tokens.len(),
+        });
+    }
+
+    let mut accepted_prefix_len = 0usize;
+    let mut accepted_eos = false;
+    for (&draft_tok, &argmax_tok) in capped_draft.iter().zip(&verify.argmax_tokens) {
+        if draft_tok != argmax_tok {
+            break;
+        }
+        accepted_prefix_len += 1;
+        if is_eos(draft_tok) {
+            accepted_eos = true;
+            break;
+        }
+    }
+
+    let tokens = if accepted_eos || (k > 0 && accepted_prefix_len == k) {
+        capped_draft[..accepted_prefix_len].to_vec()
+    } else {
+        let mut prefix = Vec::with_capacity(accepted_prefix_len + 1);
+        prefix.extend_from_slice(&capped_draft[..accepted_prefix_len]);
+        prefix.push(verify.argmax_tokens[accepted_prefix_len]);
+        prefix
+    };
+
+    // Truncate KV after `tokens[..tokens.len() - 1]` so `tokens.last()` serves
+    // uniformly as the decode seed (Algorithm 1, line 7).
+    backend.rollback_kv(kv, tokens.len() - 1)?;
+    Ok(DecodeProgress {
+        tokens,
+        accepted_prefix_len,
+        draft_len: k,
+        decode_steps: 0,
+    })
 }

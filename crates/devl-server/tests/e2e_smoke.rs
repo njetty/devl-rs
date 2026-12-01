@@ -260,6 +260,47 @@ fn server_endpointing_finalizes_without_a_client_commit() {
 }
 
 #[test]
+fn batched_server_matches_offline_decode_under_concurrent_streams() {
+    // Uneven lengths, both transports at once, against batching disabled,
+    // a batch size of one, and opt-in batching with a collection delay.
+    let lengths = [32_000, 11_000, 24_000, 4_000, 16_000, 27_200, 8_000, 19_200];
+    let mut runs = Vec::new();
+    for extra in [
+        &["--max-batch-size", "1"][..],
+        &["--max-batch-size", "4", "--batch-wait-ms", "5"][..],
+        &["--max-batch-size", "8", "--workers", "1"][..],
+    ] {
+        let mut args = vec!["--draft-cadence-ms", "250", "--max-streams", "16"];
+        args.extend_from_slice(extra);
+        let server = Server::start(&args);
+        let finals: Vec<String> = thread::scope(|scope| {
+            let handles: Vec<_> = lengths
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| {
+                    let t = TRANSPORTS[i % 2];
+                    let server = &server;
+                    scope.spawn(move || {
+                        let samples = tone(n);
+                        let replay = Replay {
+                            frame_samples: 4_000,
+                            ..Replay::default()
+                        };
+                        let outcome = server.run(t, &samples, &replay);
+                        assert_final(&outcome, &samples);
+                        outcome.terminal().unwrap()["text"].to_string()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        server.stop();
+        runs.push(finals);
+    }
+    assert!(runs.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
 fn unavailable_backend_exits_with_an_error() {
     let status = Command::new(env!("CARGO_BIN_EXE_devl-server"))
         .args(["--backend", "does-not-exist", "--http", "127.0.0.1:0"])

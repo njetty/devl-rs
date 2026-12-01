@@ -215,3 +215,51 @@ fn zero_wait_and_singleton_admit_drafts_immediately() {
         assert_eq!(streams(&scheduler.try_next_batch().unwrap()), [1]);
     }
 }
+
+#[test]
+fn status_snapshot_and_counters_track_admitted_jobs() {
+    let scheduler = BatchScheduler::new(BatchSchedulerConfig {
+        draft_wait: Duration::ZERO,
+        ..config()
+    });
+    let a = scheduler.submit(StreamId(1), Draft, Some(0), ()).unwrap();
+    let b = scheduler.submit(StreamId(2), Draft, Some(0), ()).unwrap();
+    assert_eq!(scheduler.queued_drafts(), 2);
+    let drafts = scheduler.try_next_batch().unwrap();
+    assert_eq!(streams(&drafts), [1, 2]);
+    assert_eq!(
+        (scheduler.active_drafts(), scheduler.active_commits()),
+        (2, 0)
+    );
+
+    let keys = [(StreamId(1), a), (StreamId(2), b), (StreamId(2), b + 99)];
+    assert_eq!(
+        scheduler.job_statuses(&keys),
+        [
+            BatchJobStatus::Active,
+            BatchJobStatus::Active,
+            BatchJobStatus::Cancelled
+        ]
+    );
+    // A commit accepted after the snapshot asks both drafts to yield.
+    scheduler.submit(StreamId(3), Commit, Some(0), ()).unwrap();
+    assert_eq!(scheduler.queued_commits(), 1);
+    assert_eq!(
+        scheduler.job_statuses(&keys[..2]),
+        [BatchJobStatus::Yield; 2]
+    );
+    scheduler.cancel_stream(StreamId(2));
+    assert_eq!(
+        scheduler.job_status(StreamId(2), b),
+        BatchJobStatus::Cancelled
+    );
+    drop(drafts);
+    assert_eq!(scheduler.active_drafts(), 0);
+    let commit = scheduler.try_next_batch().unwrap();
+    assert_eq!(
+        (scheduler.queued_commits(), scheduler.active_commits()),
+        (0, 1)
+    );
+    drop(commit);
+    assert_eq!(scheduler.active_commits(), 0);
+}
