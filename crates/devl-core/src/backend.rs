@@ -32,6 +32,30 @@ pub struct StepOutput {
     pub logits: Option<Vec<f32>>,
 }
 
+/// One verification row with exclusive access to its working decoder cache.
+pub struct VerifyRow<'a, A, K> {
+    /// Audio conditioning for this row.
+    pub encoding: &'a A,
+    /// Fresh cache to populate according to the scalar verification contract.
+    pub kv: &'a mut K,
+    /// Prior draft capped to the session's token limit.
+    pub draft: &'a [TokenId],
+}
+
+/// One resumed decode row with exclusive access to its working decoder cache.
+pub struct DecodeRow<'a, A, K> {
+    /// Audio conditioning for this row.
+    pub encoding: &'a A,
+    /// Cache to advance by one logical position.
+    pub kv: &'a mut K,
+    /// Token to feed at the current cache position.
+    pub input_token: TokenId,
+}
+
+/// Ordered batch outputs. The outer error invalidates every input row.
+/// An inner error invalidates only the corresponding row.
+pub type BatchResult<T, E> = Result<Vec<Result<T, E>>, E>;
+
 /// Runtime-agnostic inference interface required by the DEVL protocol.
 ///
 /// ### Input & Thread-Safety Invariants
@@ -127,6 +151,55 @@ pub trait DevlBackend {
         kv: &mut Self::KvCache,
         input_token: TokenId,
     ) -> Result<StepOutput, Self::Error>;
+
+    /// Select the largest compatible FIFO prefix of the candidate verification rows.
+    ///
+    /// Return zero or one for scalar fallback. Selection must leave all state untouched
+    /// and account for the group's projected layout and temporary memory.
+    fn verify_batch_prefix(
+        &self,
+        _rows: &[VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        0
+    }
+
+    /// Verify an eligible group under the scalar verification contract for each row.
+    ///
+    /// Return exactly one result per row in input order. A shared error or a
+    /// wrong result count invalidates all caches in the call.
+    fn verify_batch(
+        &self,
+        rows: &mut [VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<VerifyOutput, Self::Error> {
+        Ok(rows
+            .iter_mut()
+            .map(|row| self.verify_draft(row.encoding, row.kv, row.draft))
+            .collect())
+    }
+
+    /// Select the largest compatible FIFO prefix of the candidate decode rows.
+    ///
+    /// Return zero or one for scalar fallback. The same eligibility and
+    /// non-mutation requirements as [`Self::verify_batch_prefix`] apply.
+    fn decode_batch_prefix(
+        &self,
+        _rows: &[DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        0
+    }
+
+    /// Advance each eligible row by one position under the scalar step contract.
+    ///
+    /// Result ordering and failure handling follow [`Self::verify_batch`].
+    fn decode_batch(
+        &self,
+        rows: &mut [DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<StepOutput, Self::Error> {
+        Ok(rows
+            .iter_mut()
+            .map(|row| self.decode_step(row.encoding, row.kv, row.input_token))
+            .collect())
+    }
 }
 
 impl<B: DevlBackend + ?Sized> DevlBackend for &B {
@@ -179,6 +252,34 @@ impl<B: DevlBackend + ?Sized> DevlBackend for &B {
     ) -> Result<StepOutput, Self::Error> {
         (**self).decode_step(encoding, kv, input_token)
     }
+
+    fn decode_batch_prefix(
+        &self,
+        rows: &[DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        (**self).decode_batch_prefix(rows)
+    }
+
+    fn decode_batch(
+        &self,
+        rows: &mut [DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<StepOutput, Self::Error> {
+        (**self).decode_batch(rows)
+    }
+
+    fn verify_batch_prefix(
+        &self,
+        rows: &[VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        (**self).verify_batch_prefix(rows)
+    }
+
+    fn verify_batch(
+        &self,
+        rows: &mut [VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<VerifyOutput, Self::Error> {
+        (**self).verify_batch(rows)
+    }
 }
 
 impl<B: DevlBackend + ?Sized> DevlBackend for Arc<B> {
@@ -230,5 +331,33 @@ impl<B: DevlBackend + ?Sized> DevlBackend for Arc<B> {
         input_token: TokenId,
     ) -> Result<StepOutput, Self::Error> {
         (**self).decode_step(encoding, kv, input_token)
+    }
+
+    fn decode_batch_prefix(
+        &self,
+        rows: &[DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        (**self).decode_batch_prefix(rows)
+    }
+
+    fn decode_batch(
+        &self,
+        rows: &mut [DecodeRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<StepOutput, Self::Error> {
+        (**self).decode_batch(rows)
+    }
+
+    fn verify_batch_prefix(
+        &self,
+        rows: &[VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> usize {
+        (**self).verify_batch_prefix(rows)
+    }
+
+    fn verify_batch(
+        &self,
+        rows: &mut [VerifyRow<'_, Self::AudioEncoding, Self::KvCache>],
+    ) -> BatchResult<VerifyOutput, Self::Error> {
+        (**self).verify_batch(rows)
     }
 }

@@ -958,7 +958,7 @@ Cache paths exercised by the streaming runs (drafts every 2 s of buffered audio,
 
 ---
 
-## 7. Dynamic Verification and Resumed Decode (Planned for v0.3.0)
+## 7. Dynamic Verification and Resumed Decode (v0.3.0)
 
 ### 7.1 Execution boundary and scalar compatibility
 
@@ -978,6 +978,16 @@ core state transitions drive scalar and batched execution, including prefix
 matching, rollback selection, EOS, token limits, checkpoint promotion, and result
 accounting. The coordinator supplies stream admission, pending audio, and
 transport events. Backends implement inference and row packing.
+
+The synchronous core API, `DevlSession::run_draft_batch` and
+`DevlSession::commit_batch`, accepts exclusively borrowed sessions that hold
+backend references. It runs already selected passes to completion without
+scheduler integration, collection waits, or preemption. Each dispatch uses a
+contiguous prefix of ready rows sharing one backend reference. The size limit
+bounds each inference call. The caller controls how many sessions to submit.
+Set the limit to zero or one to run complete scalar passes in input order,
+or use `run_draft_cancellable` for scalar checkpoint preemption.
+Both batch methods return one result per supplied session in input order.
 
 ### 7.2 Row input, state, and results
 
@@ -1036,7 +1046,14 @@ the next row would exceed a limit or is incompatible. A singleton or a head
 row with no eligible batch implementation takes the scalar path when selected.
 Scalar calls use the same priority and lifecycle accounting.
 
-### 7.4 Admission, priority, and collection delay
+The `DevlBackend::verify_batch_prefix` and `decode_batch_prefix` hooks select
+eligible prefixes before any cache mutation. Their defaults select scalar
+fallback. An opted-in backend implements the corresponding `verify_batch` or
+`decode_batch` inference method. Shared execution errors and invalid result
+counts surface as per-session `BatchError` values for the affected dispatch.
+Other failures retain their underlying `DevlError` as a row error.
+
+### 7.4 Admission, priority, and collection delay (planned)
 
 Core owns job admission and stage dispatch. Preserve FIFO commit admission by
 submission sequence and the existing draft coalescing and concurrency cap.
@@ -1080,7 +1097,7 @@ prefix as ineligible for promotion. The added blocking work on a shared lane
 is bounded in operations by the call already in flight and its row retirement.
 Actual call duration depends on model, shape, and hardware.
 
-### 7.5 Ownership, cancellation, and teardown
+### 7.5 Ownership, cancellation, and teardown (planned)
 
 The worker takes exclusive ownership of the session or its pass state under a
 short per-stream guard, then releases the guard before waiting or invoking a
