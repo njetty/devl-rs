@@ -33,7 +33,7 @@ candle-nn.workspace = true
 candle-transformers.workspace = true
 hound = "3.5"
 serde_json = "1"
-sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tokenizers = "0.23"
 
 [[example]]
